@@ -1,0 +1,328 @@
+package com.example.ui.screens
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material.icons.outlined.VisibilityOff
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.platform.LocalContext
+import com.example.R
+import com.example.domain.BiometricGate
+import com.example.domain.TailscaleSecurity
+import com.example.model.ConnectionState
+import com.example.model.ServerConfig
+import com.example.ui.theme.CommandColors
+
+@Composable
+fun ServerSettingsDialog(
+    currentConfig: ServerConfig,
+    localTailscaleIp: String?,
+    pollIntervalSeconds: Int,
+    connectionState: ConnectionState,
+    onDismiss: () -> Unit,
+    onSaveAndConnect: (ServerConfig) -> Unit,
+    onPollIntervalChange: (Int) -> Unit,
+    onDisconnect: () -> Unit,
+    onClearTokens: () -> Unit
+) {
+    val c = CommandColors
+    val context = LocalContext.current
+    val tokenTitle = stringResource(R.string.biometric_token_title)
+    @Suppress("DEPRECATION")
+    val clipboard = LocalClipboardManager.current
+    var host by remember(currentConfig) { mutableStateOf(currentConfig.host.ifBlank { localTailscaleIp ?: "" }) }
+    var portText by remember(currentConfig) { mutableStateOf(currentConfig.port.toString()) }
+    var authToken by remember(currentConfig) { mutableStateOf(currentConfig.authToken) }
+    var approvalToken by remember(currentConfig) { mutableStateOf(currentConfig.approvalToken) }
+    var showBearer by remember { mutableStateOf(false) }
+    var showApproval by remember { mutableStateOf(false) }
+
+    val portInt = portText.toIntOrNull() ?: 0
+    val hostValid = host.isBlank() || TailscaleSecurity.isAllowedServerHost(host)
+    val portValid = TailscaleSecurity.isValidPort(portInt)
+    val bearerValid = authToken.length >= 32
+    val canConnect = host.isNotBlank() && hostValid && portValid && bearerValid
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = c.surface,
+            border = BorderStroke(1.5.dp, c.borderStrong),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier
+                    .verticalScroll(rememberScrollState())
+                    .padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = stringResource(R.string.server_settings_title),
+                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                    color = c.textPrimary
+                )
+                Text(
+                    text = stringResource(R.string.tailscale_warning),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = c.warn,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(c.warnContainer)
+                        .border(1.dp, c.warn.copy(alpha = 0.6f), RoundedCornerShape(8.dp))
+                        .padding(10.dp)
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Device Tailscale IP: ${localTailscaleIp ?: "Not detected"}",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                        color = if (localTailscaleIp != null) c.safe else c.textMuted
+                    )
+                    if (host.isNotBlank() && portValid) {
+                        IconButton(
+                            onClick = { clipboard.setText(AnnotatedString("http://${host.trim()}:$portInt")) },
+                            modifier = Modifier.testTag("copy_server_url_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.ContentCopy,
+                                contentDescription = "Copy server URL",
+                                tint = c.accent,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Auto-refresh:",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = c.textSecondary
+                    )
+                    listOf(0 to "Off", 15 to "15s", 30 to "30s").forEach { (sec, label) ->
+                        FilterChip(
+                            selected = pollIntervalSeconds == sec,
+                            onClick = { onPollIntervalChange(sec) },
+                            label = { Text(label) }
+                        )
+                    }
+                }
+                OutlinedTextField(
+                    value = host,
+                    onValueChange = { raw ->
+                        val (parsedHost, parsedPort) = TailscaleSecurity.normalizeHostInput(raw)
+                        host = if (raw.contains("://") || parsedPort != null) parsedHost else raw
+                        if (parsedPort != null && TailscaleSecurity.isValidPort(parsedPort)) {
+                            portText = parsedPort.toString()
+                        }
+                    },
+                    label = { Text("Tailscale IPv4 or 127.0.0.1") },
+                    isError = !hostValid,
+                    supportingText = {
+                        if (!hostValid) Text("Must be 100.64.0.0/10 or loopback.", color = c.risk)
+                    },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_host_input")
+                )
+                OutlinedTextField(
+                    value = portText,
+                    onValueChange = { portText = it.filter { ch -> ch.isDigit() } },
+                    label = { Text("Port (1024–65535)") },
+                    isError = !portValid,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = authToken,
+                    onValueChange = { authToken = it },
+                    label = { Text("API bearer token (32+ chars)") },
+                    singleLine = true,
+                    visualTransformation = if (showBearer) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = {
+                            if (showBearer) {
+                                showBearer = false
+                            } else {
+                                BiometricGate.authenticateOrProceed(
+                                    context = context,
+                                    title = tokenTitle,
+                                    subtitle = "Reveal API bearer token",
+                                    onSuccess = { showBearer = true },
+                                    onError = {}
+                                )
+                            }
+                        }) {
+                            Icon(
+                                imageVector = if (showBearer) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                                contentDescription = "Toggle bearer token visibility",
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    },
+                    supportingText = {
+                        Text(
+                            text = "${authToken.length}/32 chars min",
+                            color = if (bearerValid) c.safe else c.warn
+                        )
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_bearer_input")
+                )
+                OutlinedTextField(
+                    value = approvalToken,
+                    onValueChange = { approvalToken = it },
+                    label = { Text("Local approval token (optional)") },
+                    singleLine = true,
+                    visualTransformation = if (showApproval) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = {
+                            if (showApproval) {
+                                showApproval = false
+                            } else {
+                                BiometricGate.authenticateOrProceed(
+                                    context = context,
+                                    title = tokenTitle,
+                                    subtitle = "Reveal local approval token",
+                                    onSuccess = { showApproval = true },
+                                    onError = {}
+                                )
+                            }
+                        }) {
+                            Icon(
+                                imageVector = if (showApproval) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                                contentDescription = "Toggle approval token visibility",
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    },
+                    supportingText = {
+                        Text("Separate X-SC-Approval-Token for local approvals only.")
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                if (connectionState is ConnectionState.Error) {
+                    Text(
+                        text = connectionState.message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = c.risk
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(4.dp))
+                Button(
+                    onClick = {
+                        onSaveAndConnect(
+                            ServerConfig(
+                                host = host.trim(),
+                                port = portInt,
+                                authToken = authToken.trim(),
+                                approvalToken = approvalToken.trim()
+                            )
+                        )
+                    },
+                    enabled = canConnect && connectionState !is ConnectionState.Connecting,
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = c.accent,
+                        contentColor = c.onAccent
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("settings_connect_button")
+                ) {
+                    Text(
+                        text = if (connectionState is ConnectionState.Connecting) "Connecting…" else "Save & connect",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold)
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TextButton(
+                        onClick = {
+                            BiometricGate.authenticateOrProceed(
+                                context = context,
+                                title = tokenTitle,
+                                subtitle = "Clear saved Tailscale tokens",
+                                onSuccess = onClearTokens,
+                                onError = {}
+                            )
+                        }
+                    ) {
+                        Text("Clear tokens", color = c.risk)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (connectionState is ConnectionState.Connected) {
+                            OutlinedButton(
+                                onClick = onDisconnect,
+                                border = BorderStroke(1.dp, c.border)
+                            ) {
+                                Text("Disconnect", color = c.textSecondary)
+                            }
+                        }
+                        TextButton(onClick = onDismiss) {
+                            Text("Close", color = c.textSecondary)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

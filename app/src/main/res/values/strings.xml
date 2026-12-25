@@ -1,0 +1,36 @@
+<resources>
+    <string name="app_name">Android Automation - AI Studio</string>
+    <string name="app_subtitle">Command Center · v1.3.0-ai-studio</string>
+    <string name="preview_mode_tag">Preview · simulated data only</string>
+    <string name="live_mode_tag">Connected · Tailscale server</string>
+    <string name="tab_status">Status</string>
+    <string name="tab_actions">Actions</string>
+    <string name="tab_jobs">Jobs</string>
+    <string name="tab_files">Files</string>
+    <string name="filter_placeholder">Search this view</string>
+    <string name="filter_label">Filter cards</string>
+    <string name="no_matching_cards">No matching cards.</string>
+    <string name="project_status_heading">Project status</string>
+    <string name="project_status_desc">Load the project-status.json file from your project folder. This is a local snapshot, not a live connection.</string>
+    <string name="select_status_json">Select status JSON</string>
+    <string name="load_bundled_snapshot">Load bundled snapshot</string>
+    <string name="no_status_loaded">No status file loaded.</string>
+    <string name="details_heading">Details</string>
+    <string name="details_default">Select a card to inspect its preview. No device actions are performed.</string>
+    <string name="server_settings_title">Server connection</string>
+    <string name="tailscale_warning">Tailscale IPv4 (100.64.0.0/10) or loopback (127.0.0.1) only. Keep bearer and approval tokens separate and private.</string>
+    <string name="cd_settings">Server connection and security settings</string>
+    <string name="cd_refresh">Refresh status and tailnet check</string>
+    <string name="cd_clear_filter">Clear filter</string>
+    <string name="cd_hero_banner">Android Automation - AI Studio mesh command banner</string>
+    <string name="cd_expand_card">Toggle card details</string>
+    <string name="tab_omnichat">OmniChat</string>
+    <string name="tab_vault">Vault</string>
+    <string name="cd_command_palette">Open Command Palette (Ctrl+K)</string>
+    <string name="cd_ai_providers">Configure multi-provider AI models and encrypted keys</string>
+    <string name="cd_abac_profile">Edit ABAC department, clearance, and privacy settings</string>
+    <string name="continue_local_only">Continue Offline (Local Tools Only)</string>
+    <string name="biometric_approval_title">Approve high-risk command</string>
+    <string name="biometric_token_title">Unlock protected tokens</string>
+    <string name="local_mode_cloud_notice">Sign in with Google to unlock cloud-synced OmniChat, Notes Vault, Agent Studio, and Knowledge Graph.</string>
+</resources>

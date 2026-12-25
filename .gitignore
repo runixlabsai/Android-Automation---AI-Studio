@@ -1,0 +1,13 @@
+node_modules/
+config.json
+workspace/
+*.log
+firebaseAdmin.json
+tokenStore.json
+.DS_Store
+state/
+.env
+.env.*
+workspace/*
+!workspace/.gitkeep
+*-debug.log

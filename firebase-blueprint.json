@@ -1,0 +1,151 @@
+{
+  "entities": {
+    "VaultNote": {
+      "title": "VaultNote",
+      "description": "Indexed note stored in the user's OmniChat Notes Vault with ABAC metadata.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "title": { "type": "string", "description": "Note title (1-160 chars)." },
+        "body": { "type": "string", "description": "Note body text (0-12000 chars)." },
+        "tags": { "type": "array", "description": "Bounded tag list (up to 10 tags)." },
+        "departmentCode": { "type": "string", "description": "ABAC department label." },
+        "securityClearance": { "type": "string", "enum": ["standard", "elevated", "restricted"] },
+        "source": { "type": "string", "description": "Origin such as manual, extraction, or chat." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Client writes FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Client writes FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "title", "body", "tags", "departmentCode", "securityClearance", "source", "createdAt", "updatedAt"]
+    },
+    "AgentPersona": {
+      "title": "AgentPersona",
+      "description": "Configurable Agent Studio persona with ABAC attributes and toolset tags.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "name": { "type": "string" },
+        "role": { "type": "string" },
+        "systemPrompt": { "type": "string" },
+        "departmentCode": { "type": "string" },
+        "securityClearance": { "type": "string", "enum": ["standard", "elevated", "restricted"] },
+        "toolset": { "type": "array" },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "name", "role", "systemPrompt", "departmentCode", "securityClearance", "toolset", "active", "createdAt", "updatedAt"]
+    },
+    "GraphNode": {
+      "title": "GraphNode",
+      "description": "Knowledge Graph entity extracted from text/logs or created manually.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "label": { "type": "string" },
+        "entityType": { "type": "string" },
+        "description": { "type": "string" },
+        "departmentCode": { "type": "string" },
+        "sourceRef": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "label", "entityType", "description", "departmentCode", "sourceRef", "createdAt", "updatedAt"]
+    },
+    "GraphEdge": {
+      "title": "GraphEdge",
+      "description": "Directed relationship between two Knowledge Graph nodes.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "fromNodeId": { "type": "string" },
+        "toNodeId": { "type": "string" },
+        "relationLabel": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "fromNodeId", "toNodeId", "relationLabel", "createdAt", "updatedAt"]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "Unified Chat turn persisted under the signed-in user.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "role": { "type": "string", "enum": ["user", "model"] },
+        "content": { "type": "string" },
+        "agentId": { "type": "string" },
+        "agentName": { "type": "string" },
+        "piiRedactedCount": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "role", "content", "agentId", "agentName", "piiRedactedCount", "createdAt", "updatedAt"]
+    },
+    "ExtractionRecord": {
+      "title": "ExtractionRecord",
+      "description": "Batch Extraction Pipeline run summary and ZLIB compression metrics.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "sourceTitle": { "type": "string" },
+        "summary": { "type": "string" },
+        "actionItems": { "type": "array" },
+        "riskFlags": { "type": "array" },
+        "entityCount": { "type": "integer" },
+        "edgeCount": { "type": "integer" },
+        "originalBytes": { "type": "integer" },
+        "compressedBytes": { "type": "integer" },
+        "piiRedactedCount": { "type": "integer" },
+        "departmentCode": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "sourceTitle", "summary", "actionItems", "riskFlags", "entityCount", "edgeCount", "originalBytes", "compressedBytes", "piiRedactedCount", "departmentCode", "createdAt", "updatedAt"]
+    },
+    "UserAbacProfile": {
+      "title": "UserAbacProfile",
+      "description": "Private user ABAC preferences and PII protection setting.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "displayName": { "type": "string" },
+        "departmentCode": { "type": "string" },
+        "securityClearance": { "type": "string", "enum": ["standard", "elevated", "restricted"] },
+        "piiMaskEnabled": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "displayName", "departmentCode", "securityClearance", "piiMaskEnabled", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/notes/{noteId}": {
+      "schema": { "$ref": "VaultNote" },
+      "description": "Private per-user Notes Vault documents."
+    },
+    "/users/{userId}/agents/{agentId}": {
+      "schema": { "$ref": "AgentPersona" },
+      "description": "Private per-user Agent Studio personas."
+    },
+    "/users/{userId}/graphNodes/{nodeId}": {
+      "schema": { "$ref": "GraphNode" },
+      "description": "Private per-user Knowledge Graph entity nodes."
+    },
+    "/users/{userId}/graphEdges/{edgeId}": {
+      "schema": { "$ref": "GraphEdge" },
+      "description": "Private per-user Knowledge Graph relationship edges."
+    },
+    "/users/{userId}/chatMessages/{messageId}": {
+      "schema": { "$ref": "ChatMessage" },
+      "description": "Private per-user Unified Chat conversation history."
+    },
+    "/users/{userId}/extractions/{extractionId}": {
+      "schema": { "$ref": "ExtractionRecord" },
+      "description": "Private per-user Batch Extraction Pipeline run history."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "UserAbacProfile" },
+      "description": "Private per-user ABAC profile and security toggles."
+    }
+  }
+}

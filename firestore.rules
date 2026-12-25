@@ -1,0 +1,228 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidClearance(value) {
+      return value is string && value in ['standard', 'elevated', 'restricted'];
+    }
+
+    function isValidBoundedStringList(value, maxItems) {
+      return value is list &&
+        value.size() <= maxItems &&
+        (value.size() == 0 || (value[0] is string && value[0].size() <= 120));
+    }
+
+    function isValidTimestamp(value) {
+      return value is timestamp && value <= request.time;
+    }
+
+    function isValidVaultNote(data, userId) {
+      return data.userId is string && data.userId == userId &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
+        data.body is string && data.body.size() <= 12000 &&
+        isValidBoundedStringList(data.tags, 10) &&
+        data.departmentCode is string && data.departmentCode.size() >= 1 && data.departmentCode.size() <= 32 &&
+        isValidClearance(data.securityClearance) &&
+        data.source is string && data.source.size() >= 1 && data.source.size() <= 64 &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidAgentPersona(data, userId) {
+      return data.userId is string && data.userId == userId &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+        data.role is string && data.role.size() >= 1 && data.role.size() <= 100 &&
+        data.systemPrompt is string && data.systemPrompt.size() >= 1 && data.systemPrompt.size() <= 4000 &&
+        data.departmentCode is string && data.departmentCode.size() >= 1 && data.departmentCode.size() <= 32 &&
+        isValidClearance(data.securityClearance) &&
+        isValidBoundedStringList(data.toolset, 8) &&
+        data.active is bool &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidGraphNode(data, userId) {
+      return data.userId is string && data.userId == userId &&
+        data.label is string && data.label.size() >= 1 && data.label.size() <= 100 &&
+        data.entityType is string && data.entityType.size() >= 1 && data.entityType.size() <= 40 &&
+        data.description is string && data.description.size() <= 600 &&
+        data.departmentCode is string && data.departmentCode.size() >= 1 && data.departmentCode.size() <= 32 &&
+        data.sourceRef is string && data.sourceRef.size() <= 160 &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidGraphEdge(data, userId) {
+      return data.userId is string && data.userId == userId &&
+        isValidId(data.fromNodeId) &&
+        isValidId(data.toNodeId) &&
+        data.relationLabel is string && data.relationLabel.size() >= 1 && data.relationLabel.size() <= 60 &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidChatMessage(data, userId) {
+      return data.userId is string && data.userId == userId &&
+        data.role is string && data.role in ['user', 'model'] &&
+        data.content is string && data.content.size() >= 1 && data.content.size() <= 16000 &&
+        data.agentId is string && data.agentId.size() <= 128 &&
+        data.agentName is string && data.agentName.size() <= 80 &&
+        data.piiRedactedCount is int && data.piiRedactedCount >= 0 && data.piiRedactedCount <= 1000 &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidExtractionRecord(data, userId) {
+      return data.userId is string && data.userId == userId &&
+        data.sourceTitle is string && data.sourceTitle.size() >= 1 && data.sourceTitle.size() <= 160 &&
+        data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 4000 &&
+        isValidBoundedStringList(data.actionItems, 20) &&
+        isValidBoundedStringList(data.riskFlags, 20) &&
+        data.entityCount is int && data.entityCount >= 0 && data.entityCount <= 200 &&
+        data.edgeCount is int && data.edgeCount >= 0 && data.edgeCount <= 400 &&
+        data.originalBytes is int && data.originalBytes >= 0 && data.originalBytes <= 2000000 &&
+        data.compressedBytes is int && data.compressedBytes >= 0 && data.compressedBytes <= 2000000 &&
+        data.piiRedactedCount is int && data.piiRedactedCount >= 0 && data.piiRedactedCount <= 5000 &&
+        data.departmentCode is string && data.departmentCode.size() >= 1 && data.departmentCode.size() <= 32 &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidUserAbacProfile(data, userId) {
+      return data.userId is string && data.userId == userId &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+        data.departmentCode is string && data.departmentCode.size() >= 1 && data.departmentCode.size() <= 32 &&
+        isValidClearance(data.securityClearance) &&
+        data.piiMaskEnabled is bool &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    match /users/{userId} {
+      match /notes/{noteId} {
+        allow list: if isSignedIn() && isOwner(userId);
+        allow get: if isSignedIn() && isValidId(noteId) && isOwner(userId);
+        allow create: if isSignedIn() && isOwner(userId) && isValidId(noteId) &&
+          incoming().keys().hasAll(['userId', 'title', 'body', 'tags', 'departmentCode', 'securityClearance', 'source', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['userId', 'title', 'body', 'tags', 'departmentCode', 'securityClearance', 'source', 'createdAt', 'updatedAt']) &&
+          isValidVaultNote(incoming(), userId);
+        allow update: if isSignedIn() && isOwner(userId) && isValidId(noteId) &&
+          isValidVaultNote(incoming(), userId) &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'body', 'tags', 'departmentCode', 'securityClearance', 'source', 'updatedAt']);
+        allow delete: if isSignedIn() && isOwner(userId) && isValidId(noteId);
+      }
+
+      match /agents/{agentId} {
+        allow list: if isSignedIn() && isOwner(userId);
+        allow get: if isSignedIn() && isValidId(agentId) && isOwner(userId);
+        allow create: if isSignedIn() && isOwner(userId) && isValidId(agentId) &&
+          incoming().keys().hasAll(['userId', 'name', 'role', 'systemPrompt', 'departmentCode', 'securityClearance', 'toolset', 'active', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['userId', 'name', 'role', 'systemPrompt', 'departmentCode', 'securityClearance', 'toolset', 'active', 'createdAt', 'updatedAt']) &&
+          isValidAgentPersona(incoming(), userId);
+        allow update: if isSignedIn() && isOwner(userId) && isValidId(agentId) &&
+          isValidAgentPersona(incoming(), userId) &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'role', 'systemPrompt', 'departmentCode', 'securityClearance', 'toolset', 'active', 'updatedAt']);
+        allow delete: if isSignedIn() && isOwner(userId) && isValidId(agentId);
+      }
+
+      match /graphNodes/{nodeId} {
+        allow list: if isSignedIn() && isOwner(userId);
+        allow get: if isSignedIn() && isValidId(nodeId) && isOwner(userId);
+        allow create: if isSignedIn() && isOwner(userId) && isValidId(nodeId) &&
+          incoming().keys().hasAll(['userId', 'label', 'entityType', 'description', 'departmentCode', 'sourceRef', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['userId', 'label', 'entityType', 'description', 'departmentCode', 'sourceRef', 'createdAt', 'updatedAt']) &&
+          isValidGraphNode(incoming(), userId);
+        allow update: if isSignedIn() && isOwner(userId) && isValidId(nodeId) &&
+          isValidGraphNode(incoming(), userId) &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['label', 'entityType', 'description', 'departmentCode', 'sourceRef', 'updatedAt']);
+        allow delete: if isSignedIn() && isOwner(userId) && isValidId(nodeId);
+      }
+
+      match /graphEdges/{edgeId} {
+        allow list: if isSignedIn() && isOwner(userId);
+        allow get: if isSignedIn() && isValidId(edgeId) && isOwner(userId);
+        allow create: if isSignedIn() && isOwner(userId) && isValidId(edgeId) &&
+          incoming().keys().hasAll(['userId', 'fromNodeId', 'toNodeId', 'relationLabel', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['userId', 'fromNodeId', 'toNodeId', 'relationLabel', 'createdAt', 'updatedAt']) &&
+          isValidGraphEdge(incoming(), userId) &&
+          existsAfter(/databases/$(database)/documents/users/$(userId)/graphNodes/$(incoming().fromNodeId)) &&
+          existsAfter(/databases/$(database)/documents/users/$(userId)/graphNodes/$(incoming().toNodeId));
+        allow update: if isSignedIn() && isOwner(userId) && isValidId(edgeId) &&
+          isValidGraphEdge(incoming(), userId) &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['relationLabel', 'updatedAt']);
+        allow delete: if isSignedIn() && isOwner(userId) && isValidId(edgeId);
+      }
+
+      match /chatMessages/{messageId} {
+        allow list: if isSignedIn() && isOwner(userId);
+        allow get: if isSignedIn() && isValidId(messageId) && isOwner(userId);
+        allow create: if isSignedIn() && isOwner(userId) && isValidId(messageId) &&
+          incoming().keys().hasAll(['userId', 'role', 'content', 'agentId', 'agentName', 'piiRedactedCount', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['userId', 'role', 'content', 'agentId', 'agentName', 'piiRedactedCount', 'createdAt', 'updatedAt']) &&
+          isValidChatMessage(incoming(), userId);
+        allow update: if false;
+        allow delete: if isSignedIn() && isOwner(userId) && isValidId(messageId);
+      }
+
+      match /extractions/{extractionId} {
+        allow list: if isSignedIn() && isOwner(userId);
+        allow get: if isSignedIn() && isValidId(extractionId) && isOwner(userId);
+        allow create: if isSignedIn() && isOwner(userId) && isValidId(extractionId) &&
+          incoming().keys().hasAll(['userId', 'sourceTitle', 'summary', 'actionItems', 'riskFlags', 'entityCount', 'edgeCount', 'originalBytes', 'compressedBytes', 'piiRedactedCount', 'departmentCode', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['userId', 'sourceTitle', 'summary', 'actionItems', 'riskFlags', 'entityCount', 'edgeCount', 'originalBytes', 'compressedBytes', 'piiRedactedCount', 'departmentCode', 'createdAt', 'updatedAt']) &&
+          isValidExtractionRecord(incoming(), userId);
+        allow update: if false;
+        allow delete: if isSignedIn() && isOwner(userId) && isValidId(extractionId);
+      }
+
+      match /private/{docId} {
+        allow list: if isSignedIn() && isOwner(userId);
+        allow get: if isSignedIn() && isValidId(docId) && isOwner(userId);
+        allow create: if isSignedIn() && isOwner(userId) && isValidId(docId) &&
+          incoming().keys().hasAll(['userId', 'displayName', 'departmentCode', 'securityClearance', 'piiMaskEnabled', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['userId', 'displayName', 'departmentCode', 'securityClearance', 'piiMaskEnabled', 'createdAt', 'updatedAt']) &&
+          isValidUserAbacProfile(incoming(), userId);
+        allow update: if isSignedIn() && isOwner(userId) && isValidId(docId) &&
+          isValidUserAbacProfile(incoming(), userId) &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'departmentCode', 'securityClearance', 'piiMaskEnabled', 'updatedAt']);
+        allow delete: if isSignedIn() && isOwner(userId) && isValidId(docId);
+      }
+    }
+  }
+}
