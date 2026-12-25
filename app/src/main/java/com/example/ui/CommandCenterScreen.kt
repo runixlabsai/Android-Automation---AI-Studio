@@ -110,19 +110,32 @@ import com.example.ui.components.ExpandableCommandCard
 import com.example.ui.components.ProjectStatusSection
 import com.example.ui.components.QuickCapabilityGrid
 import com.example.ui.components.VariationQuickStrip
+import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.Usb
+import androidx.compose.material.icons.outlined.Wifi
+import com.example.domain.IncidentBundleHelper
+import com.example.domain.PiiMasker
+import com.example.model.AllowlistedCommand
+import com.example.model.WorkflowPlaybook
+import com.example.model.WorkflowStepKind
 import com.example.ui.screens.AbacProfileDialog
 import com.example.ui.screens.ActionsAndDiagnosticsSection
 import com.example.ui.screens.AgentStudioSection
 import com.example.ui.screens.AiProvidersDialog
 import com.example.ui.screens.BatchExtractionSection
 import com.example.ui.screens.CommandPaletteDialog
+import com.example.ui.screens.ConnectionsAndBackupSection
+import com.example.ui.screens.DevWorkspaceSection
 import com.example.ui.screens.FilesAndPatcherSection
 import com.example.ui.screens.JobsAndApprovalSection
 import com.example.ui.screens.KnowledgeGraphSection
+import com.example.ui.screens.McpHubSection
 import com.example.ui.screens.ServerSettingsDialog
 import com.example.ui.screens.UnifiedChatSection
 import com.example.ui.screens.VariationPickerDialog
 import com.example.ui.screens.VaultNotesSection
+import com.example.ui.screens.WorkflowsAndPlaybooksDialog
 import com.example.ui.screens.ZlibInspectorDialog
 import com.example.ui.theme.CommandColors
 
@@ -146,8 +159,90 @@ fun CommandCenterScreen(
     var showCommandPalette by remember { mutableStateOf(false) }
     var showProvidersDialog by remember { mutableStateOf(false) }
     var showAbacDialog by remember { mutableStateOf(false) }
+    var showPlaybooksDialog by remember { mutableStateOf(false) }
+    var localVaultSubTab by remember { mutableStateOf(VaultSubTab.MCP) }
     var pendingZlibExportLabel by remember { mutableStateOf("archive") }
     var pendingZlibExportPayload by remember { mutableStateOf("") }
+
+    val activeVaultSubTab = omniState?.activeSubTab ?: localVaultSubTab
+    val selectVaultSubTab: (VaultSubTab) -> Unit = { sub ->
+        localVaultSubTab = sub
+        omniViewModel?.selectSubTab(sub)
+    }
+
+    val runPlaybook: (WorkflowPlaybook) -> Unit = { playbook ->
+        viewModel.appendPlaybookLog("Started playbook: ${playbook.name} (${playbook.steps.size} steps)")
+        playbook.steps.forEach { step ->
+            when (step.kind) {
+                WorkflowStepKind.DIAGNOSTIC -> {
+                    val cmd = AllowlistedCommand.entries.firstOrNull { it.wireName.equals(step.parameter, ignoreCase = true) }
+                        ?: AllowlistedCommand.GIT_STATUS
+                    viewModel.runDiagnosticCommand(cmd)
+                    viewModel.appendPlaybookLog("• Diagnostic queued: ${cmd.wireName}")
+                }
+                WorkflowStepKind.PII_SCRUB -> {
+                    val src = state.lastDiagnostic?.stdout ?: state.workspaceContent
+                    val res = PiiMasker.mask(src)
+                    viewModel.appendPlaybookLog("• PII scrub complete (${res.redactionCount} redaction(s))")
+                }
+                WorkflowStepKind.AI_ANALYZE -> {
+                    if (omniViewModel != null) {
+                        val diag = state.lastDiagnostic?.stdout?.take(1200).orEmpty()
+                        val prompt = buildString {
+                            append(step.parameter.ifBlank { "Summarize key risks and next safe remediation steps." })
+                            if (diag.isNotBlank()) append("\n\nLatest diagnostic output:\n```\n$diag\n```")
+                        }
+                        omniViewModel.sendChatMessage(prompt)
+                        viewModel.appendPlaybookLog("• Dispatched AI analysis to ${omniState?.activeProvider?.displayName ?: "Gemini"}")
+                    } else {
+                        viewModel.appendPlaybookLog("• AI analysis skipped (sign in to unlock OmniChat AI)")
+                    }
+                }
+                WorkflowStepKind.EXTRACT_GRAPH -> {
+                    val src = state.lastDiagnostic?.stdout ?: state.workspaceContent
+                    if (omniViewModel != null && src.isNotBlank()) {
+                        omniViewModel.loadTextIntoExtractor(playbook.name, src)
+                        viewModel.appendPlaybookLog("• Loaded ${src.length} chars into Batch Extractor")
+                    } else {
+                        viewModel.appendPlaybookLog("• Extract skipped (no signed-in vault or source text)")
+                    }
+                }
+                WorkflowStepKind.QUEUE_APPROVAL -> {
+                    val cmd = step.parameter.ifBlank { "git status --short --branch" }
+                    viewModel.queueSuggestedCommand(cmd)
+                    viewModel.appendPlaybookLog("• Queued command for Governance approval: $cmd")
+                }
+                WorkflowStepKind.MCP_TOOL -> {
+                    val comp = state.mcpComponents.firstOrNull { it.enabled && it.tools.any { t -> t.name == step.parameter } }
+                        ?: state.mcpComponents.firstOrNull { it.enabled }
+                    val tool = comp?.tools?.firstOrNull { it.name == step.parameter }
+                    if (comp != null && tool != null) {
+                        viewModel.invokeMcpTool(comp, tool, "{}")
+                        viewModel.appendPlaybookLog("• Invoked MCP tool ${comp.name}/${tool.name}")
+                    } else {
+                        viewModel.appendPlaybookLog("• MCP tool '${step.parameter}' not found on enabled components")
+                    }
+                }
+            }
+        }
+        viewModel.showBanner("Executed playbook '${playbook.name}'.")
+    }
+
+    val shareIncidentBundle: () -> Unit = {
+        val diffText = state.diffLines.joinToString("\n") { "${it.kind.name}: ${it.text}" }
+        val latestAi = omniState?.chatMessages?.lastOrNull { it.role == "model" }?.content.orEmpty()
+        val md = IncidentBundleHelper.buildSanitizedIncidentMarkdown(
+            hostLabel = if (state.isLiveConnected) state.serverConfig.host else "Local/Preview",
+            diagnostic = state.lastDiagnostic,
+            auditEntries = state.auditEntries,
+            diffSummary = diffText,
+            latestAiSummary = latestAi,
+            applyPiiMask = piiMaskEnabled
+        )
+        IncidentBundleHelper.shareTextFile(context, "incident-bundle.md", md, "text/markdown")
+            .onSuccess { viewModel.showBanner("Opened share sheet for sanitized incident bundle.") }
+            .onFailure { viewModel.showBanner("Share failed: ${it.message}") }
+    }
 
     BackHandler(enabled = state.activeTab != CommandTab.STATUS) {
         viewModel.selectTab(CommandTab.STATUS)
@@ -229,6 +324,8 @@ fun CommandCenterScreen(
             onOpenAbac = { showAbacDialog = true },
             onOpenZlibInspector = { openZlibPicker.launch(arrayOf("*/*")) },
             onExportLogsZlib = { triggerZlibExport("governance-logs.zlib", "logs", buildLogsPayload()) },
+            onOpenPlaybooks = { showPlaybooksDialog = true },
+            onSelectVaultSubTab = selectVaultSubTab,
             onRequestSignIn = onRequestSignIn
         )
     }
@@ -436,6 +533,53 @@ fun CommandCenterScreen(
                                         onPickStatusJson = { statusJsonPicker.launch(arrayOf("application/json", "text/plain")) }
                                     )
                                 }
+                                item("network_usb_quick_strip") {
+                                    val net = state.hardwareSnapshot.network
+                                    val usbCount = state.hardwareSnapshot.usbDevices.size
+                                    val extCount = state.hardwareSnapshot.storageVolumes.count { it.isRemovable }
+                                    CommandCardSurface(
+                                        accentColor = if (net.isValidatedInternet) c.safe else c.warn,
+                                        highlightBorder = false
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(min = 48.dp)
+                                                .clickable {
+                                                    selectVaultSubTab(VaultSubTab.IO)
+                                                    viewModel.selectTab(CommandTab.VAULT)
+                                                },
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Row(
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                modifier = Modifier.weight(1f)
+                                            ) {
+                                                Icon(
+                                                    imageVector = if (usbCount > 0 || extCount > 0) Icons.Outlined.Usb else Icons.Outlined.Wifi,
+                                                    contentDescription = "Connections and backups status",
+                                                    tint = if (net.isValidatedInternet) c.safe else c.warn,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                                Column {
+                                                    Text(
+                                                        text = "${net.primaryTransport}${if (net.hasVpn) " · VPN" else ""}${if (net.isMetered) " · Metered" else ""}",
+                                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                                        color = c.textPrimary
+                                                    )
+                                                    Text(
+                                                        text = "USB: $usbCount · Ext Drives: $extCount · Backup Targets: ${state.backupTargets.size}",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = c.textSecondary
+                                                    )
+                                                }
+                                            }
+                                            Text("I/O Hub →", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold), color = c.accent)
+                                        }
+                                    }
+                                }
                                 item("omnichat_hub_metrics") {
                                     if (omniState != null && omniViewModel != null) {
                                         CommandCardSurface(accentColor = c.accent, highlightBorder = true) {
@@ -447,14 +591,14 @@ fun CommandCenterScreen(
                                                     }
                                                 }
                                                 Text(
-                                                    "Notes: ${omniState.notes.size}  ·  Agents: ${omniState.agents.size}  ·  Graph: ${omniState.graphNodes.size}/${omniState.graphEdges.size}  ·  Extractions: ${omniState.extractions.size}",
+                                                    "Notes: ${omniState.notes.size}  ·  Agents: ${omniState.agents.size}  ·  Graph: ${omniState.graphNodes.size}/${omniState.graphEdges.size}  ·  MCP: ${state.mcpComponents.size}",
                                                     style = MaterialTheme.typography.bodySmall,
                                                     color = c.textSecondary
                                                 )
                                                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                                     OutlinedButton(onClick = { viewModel.selectTab(CommandTab.CHAT) }, border = BorderStroke(1.dp, c.accent)) { Text("Unified Chat", color = c.accent) }
-                                                    OutlinedButton(onClick = { viewModel.selectTab(CommandTab.VAULT); omniViewModel.selectSubTab(VaultSubTab.EXTRACT) }, border = BorderStroke(1.dp, c.border)) { Text("Extract") }
-                                                    OutlinedButton(onClick = { viewModel.selectTab(CommandTab.VAULT); omniViewModel.selectSubTab(VaultSubTab.GRAPH) }, border = BorderStroke(1.dp, c.border)) { Text("Graph") }
+                                                    OutlinedButton(onClick = { viewModel.selectTab(CommandTab.VAULT); selectVaultSubTab(VaultSubTab.MCP) }, border = BorderStroke(1.dp, c.border)) { Text("MCP Hub") }
+                                                    OutlinedButton(onClick = { viewModel.selectTab(CommandTab.VAULT); selectVaultSubTab(VaultSubTab.DEV) }, border = BorderStroke(1.dp, c.border)) { Text("IDEs & CLI") }
                                                     OutlinedButton(onClick = { showAbacDialog = true }, border = BorderStroke(1.dp, c.border)) { Text("ABAC Policy") }
                                                 }
                                             }
@@ -517,9 +661,24 @@ fun CommandCenterScreen(
                                         onSendToPatcher = viewModel::importPatchSuggestion,
                                         onOpenAgentStudio = {
                                             viewModel.selectTab(CommandTab.VAULT)
-                                            omniViewModel.selectSubTab(VaultSubTab.AGENTS)
+                                            selectVaultSubTab(VaultSubTab.AGENTS)
                                         },
-                                        onNotify = viewModel::showBanner
+                                        onNotify = viewModel::showBanner,
+                                        arenaMode = omniState.arenaMode,
+                                        arenaProviders = omniState.arenaProviders,
+                                        arenaReplies = omniState.arenaReplies,
+                                        isArenaRunning = omniState.isArenaRunning,
+                                        threads = omniState.threads,
+                                        activeThreadId = omniState.activeThreadId,
+                                        prompts = omniState.prompts,
+                                        previewRagCitations = omniState.previewRagMatches.citations,
+                                        onToggleArenaMode = omniViewModel::toggleArenaMode,
+                                        onToggleArenaProvider = omniViewModel::toggleArenaProvider,
+                                        onSendArena = { omniViewModel.sendArenaPrompt() },
+                                        onCreateThread = omniViewModel::createThread,
+                                        onSelectThread = omniViewModel::selectThread,
+                                        onDeleteThread = omniViewModel::deleteThread,
+                                        onSelectPromptTemplate = { omniViewModel.updateChatInput(it) }
                                     )
                                 } else {
                                     LocalModeCloudCard(onRequestSignIn = onRequestSignIn)
@@ -527,26 +686,94 @@ fun CommandCenterScreen(
                             }
 
                             CommandTab.VAULT -> {
-                                if (omniViewModel != null && omniState != null) {
-                                    item("vault_subtabs") {
-                                        Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                            VaultSubTab.entries.forEach { sub ->
-                                                FilterChip(
-                                                    selected = omniState.activeSubTab == sub,
-                                                    onClick = { omniViewModel.selectSubTab(sub) },
-                                                    label = { Text(sub.label) },
-                                                    modifier = Modifier.testTag("vault_subtab_${sub.name.lowercase()}")
-                                                )
-                                            }
+                                item("vault_subtabs") {
+                                    Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        VaultSubTab.entries.forEach { sub ->
+                                            FilterChip(
+                                                selected = activeVaultSubTab == sub,
+                                                onClick = { selectVaultSubTab(sub) },
+                                                label = { Text(sub.label) },
+                                                modifier = Modifier.testTag("vault_subtab_${sub.name.lowercase()}")
+                                            )
                                         }
                                     }
-                                    item("vault_body") {
-                                        val defaultDept = omniState.abacProfile?.departmentCode ?: "OPS"
-                                        when (omniState.activeSubTab) {
-                                            VaultSubTab.NOTES -> VaultNotesSection(
+                                }
+                                item("vault_body") {
+                                    when (activeVaultSubTab) {
+                                        VaultSubTab.MCP -> McpHubSection(
+                                            components = state.mcpComponents,
+                                            lastResult = state.lastMcpResult,
+                                            isBusy = state.mcpBusy,
+                                            onSaveComponent = viewModel::saveMcpComponent,
+                                            onDeleteComponent = viewModel::deleteMcpComponent,
+                                            onToggleComponent = viewModel::toggleMcpComponent,
+                                            onDiscoverTools = viewModel::discoverMcpTools,
+                                            onInvokeTool = viewModel::invokeMcpTool,
+                                            onImportManifest = viewModel::importMcpManifest,
+                                            onExportManifest = viewModel::exportMcpManifest,
+                                            onLoadSecret = viewModel::loadMcpSecret,
+                                            onAttachCatalogToChat = { summary ->
+                                                if (omniViewModel != null) {
+                                                    omniViewModel.updateChatInput(summary)
+                                                    viewModel.selectTab(CommandTab.CHAT)
+                                                } else {
+                                                    viewModel.showBanner("Sign in to send MCP catalog to OmniChat AI.")
+                                                }
+                                            },
+                                            onNotify = viewModel::showBanner
+                                        )
+                                        VaultSubTab.DEV -> DevWorkspaceSection(
+                                            systems = state.devSystems,
+                                            onSaveSystem = viewModel::saveDevSystem,
+                                            onDeleteSystem = viewModel::deleteDevSystem,
+                                            onResetDefaults = viewModel::resetDevSystems,
+                                            onQueueCliCommand = viewModel::queueSuggestedCommand,
+                                            onExposeAsMcp = viewModel::exposeDevSystemAsMcp,
+                                            onNotify = viewModel::showBanner
+                                        )
+                                        VaultSubTab.IO -> ConnectionsAndBackupSection(
+                                            snapshot = state.hardwareSnapshot,
+                                            backupTargets = state.backupTargets,
+                                            backupSettings = state.backupSettings,
+                                            backupHistory = state.backupHistory,
+                                            isBusy = state.isBusy,
+                                            onRefreshHardware = viewModel::refreshHardwareSnapshot,
+                                            onAddBackupTarget = viewModel::addBackupTarget,
+                                            onToggleBackupTarget = viewModel::toggleBackupTarget,
+                                            onDeleteBackupTarget = viewModel::deleteBackupTarget,
+                                            onRunBackupNow = { target ->
+                                                viewModel.runBackupTargetNow(
+                                                    target = target,
+                                                    extraVaultMarkdown = omniViewModel?.buildExportableVaultJson().orEmpty(),
+                                                    extraAuditSummary = buildLogsPayload()
+                                                )
+                                            },
+                                            onRunAllBackups = {
+                                                viewModel.runAllBackupsNow(
+                                                    extraVaultMarkdown = omniViewModel?.buildExportableVaultJson().orEmpty(),
+                                                    extraAuditSummary = buildLogsPayload()
+                                                )
+                                            },
+                                            onUpdateSettings = viewModel::updateBackupSettings,
+                                            onNotify = viewModel::showBanner
+                                        )
+                                        VaultSubTab.NOTES -> if (omniViewModel != null && omniState != null) {
+                                            val defaultDept = omniState.abacProfile?.departmentCode ?: "OPS"
+                                            VaultNotesSection(
                                                 notes = omniState.notes,
                                                 defaultDepartment = defaultDept,
                                                 piiMaskEnabled = omniState.piiMaskEnabled,
+                                                vaultConflicts = omniState.vaultConflicts,
+                                                onOpenWikiLink = { label ->
+                                                    val node = omniState.graphNodes.firstOrNull { it.label.equals(label, ignoreCase = true) }
+                                                    if (node != null) {
+                                                        omniViewModel.selectGraphNode(node.id)
+                                                        selectVaultSubTab(VaultSubTab.GRAPH)
+                                                    } else {
+                                                        omniViewModel.updateGraphSearch(label)
+                                                        selectVaultSubTab(VaultSubTab.GRAPH)
+                                                    }
+                                                },
                                                 onSaveNote = { id, t, b, tags, dept, cl -> omniViewModel.saveNote(id, t, b, tags, dept, cl) },
                                                 onDeleteNote = omniViewModel::deleteNote,
                                                 onSendToExtractor = omniViewModel::loadTextIntoExtractor,
@@ -555,7 +782,9 @@ fun CommandCenterScreen(
                                                 onOpenAbacDialog = { showAbacDialog = true },
                                                 onNotify = viewModel::showBanner
                                             )
-                                            VaultSubTab.EXTRACT -> BatchExtractionSection(
+                                        } else LocalModeCloudCard(onRequestSignIn = onRequestSignIn)
+                                        VaultSubTab.EXTRACT -> if (omniViewModel != null && omniState != null) {
+                                            BatchExtractionSection(
                                                 title = omniState.extractionTitle,
                                                 sourceText = omniState.extractionSourceText,
                                                 saveAsNote = omniState.saveExtractionAsNote,
@@ -572,7 +801,10 @@ fun CommandCenterScreen(
                                                 onDeleteExtraction = omniViewModel::deleteExtraction,
                                                 onRunExtraction = omniViewModel::runBatchExtraction
                                             )
-                                            VaultSubTab.AGENTS -> AgentStudioSection(
+                                        } else LocalModeCloudCard(onRequestSignIn = onRequestSignIn)
+                                        VaultSubTab.AGENTS -> if (omniViewModel != null && omniState != null) {
+                                            val defaultDept = omniState.abacProfile?.departmentCode ?: "OPS"
+                                            AgentStudioSection(
                                                 agents = omniState.agents,
                                                 defaultDepartment = defaultDept,
                                                 onSaveAgent = omniViewModel::saveAgent,
@@ -581,7 +813,10 @@ fun CommandCenterScreen(
                                                 onSeedStarters = omniViewModel::seedStarterAgents,
                                                 onLaunchInChat = { id -> omniViewModel.selectAgent(id); viewModel.selectTab(CommandTab.CHAT) }
                                             )
-                                            VaultSubTab.GRAPH -> KnowledgeGraphSection(
+                                        } else LocalModeCloudCard(onRequestSignIn = onRequestSignIn)
+                                        VaultSubTab.GRAPH -> if (omniViewModel != null && omniState != null) {
+                                            val defaultDept = omniState.abacProfile?.departmentCode ?: "OPS"
+                                            KnowledgeGraphSection(
                                                 nodes = omniState.graphNodes,
                                                 edges = omniState.graphEdges,
                                                 selectedNodeId = omniState.selectedNodeId,
@@ -594,12 +829,11 @@ fun CommandCenterScreen(
                                                 onSaveNode = omniViewModel::saveManualGraphNode,
                                                 onSaveEdge = omniViewModel::saveManualGraphEdge,
                                                 onDeleteNode = omniViewModel::deleteGraphNode,
-                                                onOpenExtractor = { omniViewModel.selectSubTab(VaultSubTab.EXTRACT) }
+                                                onOpenExtractor = { selectVaultSubTab(VaultSubTab.EXTRACT) },
+                                                onNotify = viewModel::showBanner
                                             )
-                                        }
+                                        } else LocalModeCloudCard(onRequestSignIn = onRequestSignIn)
                                     }
-                                } else {
-                                    item("vault_local_notice") { LocalModeCloudCard(onRequestSignIn = onRequestSignIn) }
                                 }
                             }
 
@@ -620,13 +854,31 @@ fun CommandCenterScreen(
                                                 }
                                             }
                                             OutlinedButton(
-                                                onClick = { triggerZlibExport("governance-logs.zlib", "logs", buildLogsPayload()) },
+                                                onClick = { showPlaybooksDialog = true },
                                                 border = BorderStroke(1.dp, c.accent),
+                                                modifier = Modifier.testTag("open_playbooks_button")
+                                            ) {
+                                                Icon(Icons.Outlined.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                Spacer(modifier = Modifier.size(4.dp))
+                                                Text("Playbooks", color = c.accent)
+                                            }
+                                            OutlinedButton(
+                                                onClick = shareIncidentBundle,
+                                                border = BorderStroke(1.dp, c.border),
+                                                modifier = Modifier.testTag("share_incident_bundle_button")
+                                            ) {
+                                                Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                Spacer(modifier = Modifier.size(4.dp))
+                                                Text("Share Bundle")
+                                            }
+                                            OutlinedButton(
+                                                onClick = { triggerZlibExport("governance-logs.zlib", "logs", buildLogsPayload()) },
+                                                border = BorderStroke(1.dp, c.border),
                                                 modifier = Modifier.testTag("export_logs_zlib_button")
                                             ) {
                                                 Icon(Icons.Outlined.Archive, contentDescription = null, modifier = Modifier.size(16.dp))
                                                 Spacer(modifier = Modifier.size(6.dp))
-                                                Text("Archive .zlib", color = c.accent)
+                                                Text("Archive .zlib")
                                             }
                                             OutlinedButton(onClick = { openZlibPicker.launch(arrayOf("*/*")) }, border = BorderStroke(1.dp, c.border)) {
                                                 Icon(Icons.Outlined.Unarchive, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -641,6 +893,9 @@ fun CommandCenterScreen(
                                         isLiveConnected = state.isLiveConnected,
                                         lsRelativePath = state.lsRelativePath,
                                         piiMaskEnabled = piiMaskEnabled,
+                                        baselines = state.baselines,
+                                        onSaveBaseline = viewModel::saveDiagnosticBaseline,
+                                        onComputeDiff = viewModel::computeBaselineDiff,
                                         onLsPathChange = viewModel::updateLsPath,
                                         lastDiagnostic = state.lastDiagnostic,
                                         onRunCommand = viewModel::runDiagnosticCommand,
@@ -819,16 +1074,31 @@ fun CommandCenterScreen(
     if (showCommandPalette) {
         CommandPaletteDialog(actions = paletteActions, onDismiss = { showCommandPalette = false })
     }
+    if (showPlaybooksDialog) {
+        WorkflowsAndPlaybooksDialog(
+            playbooks = state.playbooks,
+            executionLog = state.playbookExecutionLog,
+            onRunPlaybook = runPlaybook,
+            onAddPlaybook = viewModel::addPlaybook,
+            onDeletePlaybook = viewModel::deletePlaybook,
+            onDismiss = { showPlaybooksDialog = false }
+        )
+    }
     if (showProvidersDialog && omniViewModel != null && omniState != null) {
         AiProvidersDialog(
             activeProvider = omniState.activeProvider,
             selectedModels = omniState.selectedModels,
             configuredProviders = omniState.configuredProviders,
+            autoFallbackEnabled = omniState.autoFallbackEnabled,
+            providerUsage = omniState.providerUsage,
+            lastKeyTestStatus = omniState.lastKeyTestStatus,
             loadApiKey = omniViewModel::loadProviderApiKey,
             onSelectProvider = omniViewModel::selectProvider,
             onSelectModel = omniViewModel::selectProviderModel,
             onSaveApiKey = omniViewModel::saveProviderApiKey,
             onClearApiKey = omniViewModel::clearProviderApiKey,
+            onToggleAutoFallback = omniViewModel::toggleAutoFallback,
+            onTestApiKey = omniViewModel::testProviderKey,
             onNotify = viewModel::showBanner,
             onDismiss = { showProvidersDialog = false }
         )
@@ -850,6 +1120,7 @@ fun CommandCenterScreen(
                 omniViewModel.loadTextIntoExtractor(title, text)
                 viewModel.selectTab(CommandTab.VAULT)
             } else null,
+            onRestoreVaultNotes = omniViewModel?.let { vm -> vm::restoreVaultNotesFromArchive },
             onLoadIntoPatcher = { text -> viewModel.importPatchSuggestion("", text.take(4000)) },
             onNotify = viewModel::showBanner,
             onDismiss = viewModel::dismissZlibInspector
@@ -864,6 +1135,13 @@ fun CommandCenterScreen(
             localTailscaleIp = state.localTailscaleIp,
             pollIntervalSeconds = state.pollIntervalSeconds,
             connectionState = state.connectionState,
+            profiles = state.serverProfiles,
+            activeProfileId = state.activeProfileId,
+            backgroundMonitorEnabled = state.backgroundMonitorEnabled,
+            onSaveProfile = viewModel::saveServerProfile,
+            onSwitchProfile = viewModel::switchServerProfile,
+            onDeleteProfile = viewModel::deleteServerProfile,
+            onToggleBackgroundMonitor = viewModel::toggleBackgroundMonitor,
             onDismiss = { viewModel.openSettingsDialog(false) },
             onSaveAndConnect = viewModel::saveAndConnect,
             onPollIntervalChange = viewModel::setPollInterval,

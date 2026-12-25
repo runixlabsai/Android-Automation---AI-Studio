@@ -33,4 +33,9 @@
     <string name="biometric_approval_title">Approve high-risk command</string>
     <string name="biometric_token_title">Unlock protected tokens</string>
     <string name="local_mode_cloud_notice">Sign in with Google to unlock cloud-synced OmniChat, Notes Vault, Agent Studio, and Knowledge Graph.</string>
+    <string name="widget_title">Android Automation Status</string>
+    <string name="widget_desc">Shows live Tailscale status, pending approval count, and active AI provider.</string>
+    <string name="tile_label">Command Center</string>
+    <string name="notif_channel_governance">Governance Alerts</string>
+    <string name="notif_channel_governance_desc">Pending approval alerts and Tailscale health status updates.</string>
 </resources>

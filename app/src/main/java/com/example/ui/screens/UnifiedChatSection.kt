@@ -65,10 +65,27 @@ import com.example.domain.PiiMasker
 import com.example.model.AgentPersona
 import com.example.model.AiProvider
 import com.example.model.ChatMessage
+import android.Manifest
+import android.app.Activity
+import android.speech.RecognizerIntent
+import android.speech.tts.TextToSpeech
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.CompareArrows
+import androidx.compose.material.icons.outlined.Mic
+import androidx.compose.material.icons.outlined.VolumeUp
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import com.example.model.ArenaReply
+import com.example.model.ChatThread
+import com.example.model.PromptTemplate
 import com.example.ui.components.BadgeTone
 import com.example.ui.components.CommandCardSurface
 import com.example.ui.components.StatusBadgePill
 import com.example.ui.theme.CommandColors
+import java.util.Locale
 
 private val SHELL_BLOCK_REGEX = Regex("""```(?:bash|sh|shell|zsh)?\s*\n([^`]+)```""", RegexOption.IGNORE_CASE)
 
@@ -106,12 +123,64 @@ fun UnifiedChatSection(
     onSendToPatcher: (String, String) -> Unit,
     onOpenAgentStudio: () -> Unit,
     onNotify: (String) -> Unit,
+    arenaMode: Boolean = false,
+    arenaProviders: Set<AiProvider> = setOf(AiProvider.GEMINI),
+    arenaReplies: List<ArenaReply> = emptyList(),
+    isArenaRunning: Boolean = false,
+    threads: List<ChatThread> = emptyList(),
+    activeThreadId: String = "thread_main",
+    prompts: List<PromptTemplate> = emptyList(),
+    previewRagCitations: List<String> = emptyList(),
+    onToggleArenaMode: (Boolean) -> Unit = {},
+    onToggleArenaProvider: (AiProvider) -> Unit = {},
+    onSendArena: () -> Unit = {},
+    onCreateThread: (String) -> Unit = {},
+    onSelectThread: (String) -> Unit = {},
+    onDeleteThread: (String) -> Unit = {},
+    onSelectPromptTemplate: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val c = CommandColors
     val context = LocalContext.current
     @Suppress("DEPRECATION")
     val clipboard = LocalClipboardManager.current
+
+    var ttsReady by remember { mutableStateOf(false) }
+    val tts = remember(context) {
+        TextToSpeech(context) { status -> ttsReady = (status == TextToSpeech.SUCCESS) }.also { engine ->
+            engine.language = Locale.getDefault()
+        }
+    }
+    DisposableEffect(tts) {
+        onDispose { tts.stop(); tts.shutdown() }
+    }
+
+    val voiceResultLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        if (res.resultCode == Activity.RESULT_OK) {
+            val spoken = res.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
+            if (!spoken.isNullOrBlank()) {
+                val merged = if (chatInput.isBlank()) spoken else "$chatInput $spoken"
+                onInputChange(merged)
+            }
+        }
+    }
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            runCatching {
+                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                    putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak prompt")
+                }
+                voiceResultLauncher.launch(intent)
+            }.onFailure { onNotify("Speech recognizer unavailable on this device.") }
+        } else {
+            onNotify("Microphone permission denied.")
+        }
+    }
 
     val photoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -218,6 +287,25 @@ fun UnifiedChatSection(
                     }
                 }
 
+                if (threads.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        threads.forEach { t ->
+                            FilterChip(
+                                selected = activeThreadId == t.id,
+                                onClick = { onSelectThread(t.id) },
+                                label = { Text(t.title) }
+                            )
+                        }
+                        IconButton(onClick = { onCreateThread("Thread ${threads.size + 1}") }) {
+                            Icon(Icons.Outlined.Add, contentDescription = "New chat thread", tint = c.accent)
+                        }
+                    }
+                }
+
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
@@ -232,12 +320,34 @@ fun UnifiedChatSection(
                         onClick = { onTogglePii(!piiMaskEnabled) },
                         label = { Text("Mask PII") }
                     )
+                    FilterChip(
+                        selected = arenaMode,
+                        onClick = { onToggleArenaMode(!arenaMode) },
+                        leadingIcon = { Icon(Icons.Outlined.CompareArrows, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                        label = { Text("Arena Compare") },
+                        modifier = Modifier.testTag("chat_arena_toggle")
+                    )
                     if (messages.isNotEmpty()) {
                         IconButton(onClick = onClearHistory) {
                             Icon(
                                 imageVector = Icons.Outlined.DeleteSweep,
                                 contentDescription = "Clear chat history",
                                 tint = c.textMuted
+                            )
+                        }
+                    }
+                }
+
+                if (arenaMode) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        AiProvider.entries.filter { configuredProviders[it] == true }.forEach { prov ->
+                            FilterChip(
+                                selected = prov in arenaProviders,
+                                onClick = { onToggleArenaProvider(prov) },
+                                label = { Text(prov.displayName) }
                             )
                         }
                     }
@@ -286,10 +396,33 @@ fun UnifiedChatSection(
                     }
                 }
 
+                if (prompts.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        prompts.forEach { tmpl ->
+                            FilterChip(
+                                selected = false,
+                                onClick = { onSelectPromptTemplate(tmpl.prompt) },
+                                label = { Text(tmpl.label) }
+                            )
+                        }
+                    }
+                }
+
+                if (previewRagCitations.isNotEmpty()) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        previewRagCitations.take(4).forEach { cite ->
+                            StatusBadgePill(text = "RAG: ${cite.take(26)}", tone = BadgeTone.ACCENT)
+                        }
+                    }
+                }
+
                 OutlinedTextField(
                     value = chatInput,
                     onValueChange = onInputChange,
-                    label = { Text("Ask ${activeProvider.displayName} or orchestrate tasks") },
+                    label = { Text(if (arenaMode) "Compare across ${arenaProviders.size} providers" else "Ask ${activeProvider.displayName} or orchestrate tasks") },
                     placeholder = { Text("Summarize Vault risks, inspect a screenshot, draft a command...") },
                     minLines = 2,
                     maxLines = 5,
@@ -300,9 +433,15 @@ fun UnifiedChatSection(
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    IconButton(
+                        onClick = { micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO) },
+                        modifier = Modifier.testTag("voice_input_button")
+                    ) {
+                        Icon(Icons.Outlined.Mic, contentDescription = "Voice input", tint = c.accent)
+                    }
                     OutlinedButton(
                         onClick = {
                             photoPicker.launch(
@@ -318,8 +457,8 @@ fun UnifiedChatSection(
                         Text("Photo")
                     }
                     Button(
-                        onClick = onSend,
-                        enabled = chatInput.isNotBlank() && !isStreaming,
+                        onClick = if (arenaMode) onSendArena else onSend,
+                        enabled = chatInput.isNotBlank() && !isStreaming && !isArenaRunning,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = c.accent,
                             contentColor = c.onAccent
@@ -336,9 +475,51 @@ fun UnifiedChatSection(
                         )
                         Spacer(modifier = Modifier.size(6.dp))
                         Text(
-                            text = if (isStreaming) "Streaming..." else "Send (${activeProvider.displayName})",
+                            text = when {
+                                isArenaRunning -> "Comparing..."
+                                isStreaming -> "Streaming..."
+                                arenaMode -> "Compare (${arenaProviders.size})"
+                                else -> "Send (${activeProvider.displayName})"
+                            },
                             fontWeight = FontWeight.Bold
                         )
+                    }
+                }
+            }
+        }
+
+        if (isArenaRunning) {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = c.accent, trackColor = c.bg)
+        }
+        if (arenaReplies.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Arena Comparison (${arenaReplies.size})", style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold), color = c.accent)
+                arenaReplies.forEach { reply ->
+                    CommandCardSurface(accentColor = if (reply.error == null) c.safe else c.risk) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    "${reply.provider.displayName} · ${reply.modelUsed} · ${reply.latencyMs}ms",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = if (reply.error == null) c.accent else c.risk
+                                )
+                                if (reply.error == null) {
+                                    OutlinedButton(
+                                        onClick = { onSaveToVault("Arena Winner · ${reply.provider.displayName}", reply.text) },
+                                        border = BorderStroke(1.dp, c.safe)
+                                    ) { Text("Save Winner", color = c.safe) }
+                                }
+                            }
+                            Text(
+                                text = reply.error ?: reply.text,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (reply.error == null) c.textPrimary else c.risk
+                            )
+                        }
                     }
                 }
             }
@@ -422,6 +603,22 @@ fun UnifiedChatSection(
                                     )
                                 }
                                 if (isModel) {
+                                    IconButton(
+                                        onClick = {
+                                            if (ttsReady) {
+                                                tts.speak(msg.content.take(1200), TextToSpeech.QUEUE_FLUSH, null, msg.id.ifBlank { "reply" })
+                                            } else {
+                                                onNotify("Text-to-speech is initializing.")
+                                            }
+                                        }
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.VolumeUp,
+                                            contentDescription = "Read reply aloud",
+                                            tint = c.textMuted,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
                                     IconButton(
                                         onClick = {
                                             onSaveToVault(

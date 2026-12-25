@@ -38,11 +38,24 @@ import com.example.ui.components.StatusBadgePill
 import com.example.ui.components.StepHeader
 import com.example.ui.theme.CommandColors
 
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import com.example.model.DiagnosticBaseline
+import com.example.model.DiffKind
+import com.example.model.DiffLine
+
 @Composable
 fun ActionsAndDiagnosticsSection(
     isLiveConnected: Boolean,
     lsRelativePath: String,
     piiMaskEnabled: Boolean = true,
+    baselines: Map<String, DiagnosticBaseline> = emptyMap(),
+    onSaveBaseline: (DiagnosticOutput) -> Unit = {},
+    onComputeDiff: (DiagnosticOutput) -> List<DiffLine> = { emptyList() },
     onLsPathChange: (String) -> Unit,
     lastDiagnostic: DiagnosticOutput?,
     onRunCommand: (AllowlistedCommand) -> Unit,
@@ -203,6 +216,40 @@ fun ActionsAndDiagnosticsSection(
                             style = MaterialTheme.typography.labelSmall,
                             color = c.textMuted
                         )
+                    }
+                    var showDiff by remember(lastDiagnostic) { mutableStateOf(false) }
+                    val hasBaseline = baselines.containsKey(lastDiagnostic.command)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = { onSaveBaseline(lastDiagnostic) },
+                            border = BorderStroke(1.dp, c.border)
+                        ) {
+                            Text(if (hasBaseline) "Update Baseline" else "Save Baseline")
+                        }
+                        if (hasBaseline) {
+                            OutlinedButton(
+                                onClick = { showDiff = !showDiff },
+                                border = BorderStroke(1.dp, c.accent)
+                            ) {
+                                Text(if (showDiff) "Hide Diff" else "Diff vs Baseline", color = c.accent)
+                            }
+                        }
+                    }
+                    if (showDiff && hasBaseline) {
+                        val diffLines = remember(lastDiagnostic, baselines) { onComputeDiff(lastDiagnostic) }
+                        val changed = diffLines.filter { it.kind != DiffKind.CONTEXT }
+                        if (changed.isEmpty()) {
+                            Text("No changes from saved baseline.", style = MaterialTheme.typography.labelSmall, color = c.safe)
+                        } else {
+                            changed.take(24).forEach { dl ->
+                                val prefix = if (dl.kind == DiffKind.ADDED) "+ " else "- "
+                                Text(
+                                    text = "$prefix${dl.text}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (dl.kind == DiffKind.ADDED) c.safe else c.risk
+                                )
+                            }
+                        }
                     }
                 }
             }

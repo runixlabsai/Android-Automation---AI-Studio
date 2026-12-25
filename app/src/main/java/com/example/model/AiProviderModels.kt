@@ -98,3 +98,35 @@ data class ZlibInspectResult(
     val decompressedBytes: Int,
     val textContent: String
 )
+
+data class ProviderUsageStats(
+    val calls: Int = 0,
+    val errors: Int = 0,
+    val totalLatencyMs: Long = 0L,
+    val estimatedTokens: Long = 0L
+) {
+    val avgLatencyMs: Long
+        get() = if (calls <= 0) 0L else totalLatencyMs / calls
+}
+
+data class ArenaReply(
+    val provider: AiProvider,
+    val modelUsed: String,
+    val text: String,
+    val latencyMs: Long,
+    val citations: List<String> = emptyList(),
+    val error: String? = null
+)
+
+data class ChatThread(
+    val id: String,
+    val title: String,
+    val agentId: String? = null,
+    val createdAt: String = ""
+)
+
+data class PromptTemplate(
+    val id: String,
+    val label: String,
+    val prompt: String
+)

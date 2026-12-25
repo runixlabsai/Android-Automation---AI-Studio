@@ -58,12 +58,17 @@ import com.example.ui.components.CommandCardSurface
 import com.example.ui.components.StatusBadgePill
 import com.example.ui.theme.CommandColors
 
+import com.example.domain.SemanticRagEngine
+import com.example.domain.VaultConflictHint
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun VaultNotesSection(
     notes: List<VaultNote>,
     defaultDepartment: String,
     piiMaskEnabled: Boolean,
+    vaultConflicts: List<VaultConflictHint> = emptyList(),
+    onOpenWikiLink: (entityLabel: String) -> Unit = {},
     onSaveNote: (String?, String, String, String, String, SecurityClearance) -> Unit,
     onDeleteNote: (String) -> Unit,
     onSendToExtractor: (String, String) -> Unit,
@@ -224,6 +229,25 @@ fun VaultNotesSection(
             modifier = Modifier.fillMaxWidth()
         )
 
+        if (vaultConflicts.isNotEmpty()) {
+            CommandCardSurface(accentColor = c.warn, highlightBorder = true) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "Conflict Hints (${vaultConflicts.size})",
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                        color = c.warn
+                    )
+                    vaultConflicts.take(3).forEach { hint ->
+                        Text(
+                            text = "• '${hint.noteATitle}' vs '${hint.noteBTitle}' (${hint.topic}): ${hint.reason}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = c.textSecondary
+                        )
+                    }
+                }
+            }
+        }
+
         if (filteredNotes.isEmpty()) {
             CommandCardSurface {
                 Text(
@@ -287,6 +311,18 @@ fun VaultNotesSection(
                                 color = c.textSecondary,
                                 maxLines = 4
                             )
+                            val wikiLinks = remember(note.body) { SemanticRagEngine.extractWikiLinks(note.body) }
+                            if (wikiLinks.isNotEmpty()) {
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    wikiLinks.take(6).forEach { entity ->
+                                        FilterChip(
+                                            selected = false,
+                                            onClick = { onOpenWikiLink(entity) },
+                                            label = { Text("[[$entity]]") }
+                                        )
+                                    }
+                                }
+                            }
                         }
                         Row(
                             modifier = Modifier.fillMaxWidth(),

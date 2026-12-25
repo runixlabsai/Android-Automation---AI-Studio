@@ -6,30 +6,51 @@ import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.AiProviderKeyStore
+import com.example.data.BackupAutomationStore
+import com.example.data.DevWorkspaceStore
+import com.example.data.McpClient
+import com.example.data.McpRegistryStore
 import com.example.data.ProjectStatusParser
 import com.example.data.ServerCommanderClient
 import com.example.data.ServerConfigStore
+import com.example.domain.BackupAutomationWorker
 import com.example.domain.CompressionEngine
 import com.example.domain.ExactMatchPatcher
+import com.example.domain.GovernanceMonitorWorker
+import com.example.domain.NetworkAndUsbDetector
 import com.example.domain.PiiMasker
 import com.example.domain.TailscaleSecurity
 import com.example.model.AllowlistedCommand
 import com.example.model.AuditEntry
+import com.example.model.BackupAutomationSettings
+import com.example.model.BackupRunLog
+import com.example.model.BackupTarget
 import com.example.model.CommandCardItem
 import com.example.model.CommandMacro
 import com.example.model.CommandTab
 import com.example.model.ConnectionState
+import com.example.model.DevSystemPreset
+import com.example.model.DiagnosticBaseline
 import com.example.model.DiagnosticOutput
 import com.example.model.DiffLine
+import com.example.model.HardwareConnectionSnapshot
+import com.example.model.McpAuthType
+import com.example.model.McpComponent
+import com.example.model.McpComponentType
+import com.example.model.McpInvocationResult
+import com.example.model.McpToolDescriptor
 import com.example.model.PatchResult
 import com.example.model.ProjectStatusSnapshot
 import com.example.model.ReplacementPair
 import com.example.model.ServerConfig
 import com.example.model.ServerLogEntry
+import com.example.model.ServerProfile
 import com.example.model.SessionEvent
 import com.example.model.TerminalJob
+import com.example.model.WorkflowPlaybook
 import com.example.model.ZlibInspectResult
 import com.example.ui.theme.VisualVariation
+import com.example.widget.CommandCenterWidgetProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -89,7 +110,25 @@ data class CommandCenterUiState(
     val diffLines: List<DiffLine> = emptyList(),
     // Saved command macros & ZLIB archive inspector
     val macros: List<CommandMacro> = emptyList(),
-    val zlibInspectResult: ZlibInspectResult? = null
+    val zlibInspectResult: ZlibInspectResult? = null,
+    // Extensible MCP framework
+    val mcpComponents: List<McpComponent> = emptyList(),
+    val lastMcpResult: McpInvocationResult? = null,
+    val mcpBusy: Boolean = false,
+    // CLI / Web / Remote Desktop IDE Hub
+    val devSystems: List<DevSystemPreset> = emptyList(),
+    // Multi-host Tailscale profiles, baselines, playbooks, monitor
+    val serverProfiles: List<ServerProfile> = emptyList(),
+    val activeProfileId: String? = null,
+    val baselines: Map<String, DiagnosticBaseline> = emptyMap(),
+    val playbooks: List<WorkflowPlaybook> = emptyList(),
+    val playbookExecutionLog: List<String> = emptyList(),
+    val backgroundMonitorEnabled: Boolean = false,
+    // Network services, USB devices, external drives & automated backups
+    val hardwareSnapshot: HardwareConnectionSnapshot = HardwareConnectionSnapshot(),
+    val backupTargets: List<BackupTarget> = emptyList(),
+    val backupSettings: BackupAutomationSettings = BackupAutomationSettings(),
+    val backupHistory: List<BackupRunLog> = emptyList()
 ) {
     val isLiveConnected: Boolean get() = connectionState is ConnectionState.Connected
 }
@@ -98,25 +137,44 @@ class CommandCenterViewModel(application: Application) : AndroidViewModel(applic
 
     private val configStore = ServerConfigStore(application)
     val providerKeyStore = AiProviderKeyStore(application)
+    private val mcpRegistryStore = McpRegistryStore(application)
+    private val mcpClient = McpClient()
+    private val devWorkspaceStore = DevWorkspaceStore(application)
+    private val backupStore = BackupAutomationStore(application)
     private val client = ServerCommanderClient()
     private var nextReplacementId = 2
     private var pollingJob: Job? = null
 
-    private val _uiState = MutableStateFlow(
-        CommandCenterUiState(
+    private val _uiState = MutableStateFlow(loadInitialUiState(application))
+    val uiState: StateFlow<CommandCenterUiState> = _uiState.asStateFlow()
+
+    private fun loadInitialUiState(app: Application): CommandCenterUiState {
+        val cfg = configStore.load()
+        return CommandCenterUiState(
             previewLoadedAt = formatNow(),
-            serverConfig = configStore.load(),
+            serverConfig = cfg,
             localTailscaleIp = TailscaleSecurity.detectLocalTailscaleIPv4(),
             visualVariation = VisualVariation.fromId(configStore.loadVariation()),
             pollIntervalSeconds = configStore.loadPollIntervalSeconds(),
-            macros = providerKeyStore.loadMacros()
+            macros = providerKeyStore.loadMacros(),
+            mcpComponents = mcpRegistryStore.loadComponents(cfg.baseUrl),
+            devSystems = devWorkspaceStore.loadSystems(),
+            serverProfiles = configStore.loadProfiles(),
+            activeProfileId = configStore.loadActiveProfileId(),
+            baselines = configStore.loadBaselines(),
+            playbooks = configStore.loadPlaybooks(),
+            backgroundMonitorEnabled = configStore.isBackgroundMonitorEnabled(),
+            hardwareSnapshot = NetworkAndUsbDetector.inspectAll(app),
+            backupTargets = backupStore.loadTargets(),
+            backupSettings = backupStore.loadSettings(),
+            backupHistory = backupStore.loadHistory()
         )
-    )
-    val uiState: StateFlow<CommandCenterUiState> = _uiState.asStateFlow()
+    }
 
     init {
         recordEvent("Preview initialized (Android Automation - AI Studio)")
         loadBundledSnapshot(silent = true)
+        pushWidgetSummary()
     }
 
     fun selectTab(tab: CommandTab) {
@@ -1142,6 +1200,355 @@ class CommandCenterViewModel(application: Application) : AndroidViewModel(applic
                 recordEvent("Loaded doc for extraction: $name")
             }.onFailure { err ->
                 showBanner("Document load failed: ${err.message}")
+            }
+        }
+    }
+
+    // --- Extensible MCP Framework ---
+
+    fun loadMcpSecret(componentId: String): String = mcpRegistryStore.loadAuthSecret(componentId)
+
+    fun saveMcpComponent(component: McpComponent, authSecret: String?) {
+        if (authSecret != null) {
+            mcpRegistryStore.saveAuthSecret(component.id, authSecret)
+        }
+        val current = _uiState.value.mcpComponents
+        val updated = if (current.any { it.id == component.id }) {
+            current.map { if (it.id == component.id) component else it }
+        } else {
+            current + component
+        }
+        mcpRegistryStore.saveComponents(updated)
+        _uiState.update { it.copy(mcpComponents = updated, bannerFeedback = "Saved MCP component '${component.name}'.") }
+        recordEvent("Saved MCP component: ${component.name}")
+    }
+
+    fun deleteMcpComponent(componentId: String) {
+        mcpRegistryStore.clearAuthSecret(componentId)
+        val updated = _uiState.value.mcpComponents.filterNot { it.id == componentId }
+        mcpRegistryStore.saveComponents(updated)
+        _uiState.update { it.copy(mcpComponents = updated, bannerFeedback = "Removed MCP component.") }
+    }
+
+    fun toggleMcpComponent(componentId: String, enabled: Boolean) {
+        val updated = _uiState.value.mcpComponents.map { if (it.id == componentId) it.copy(enabled = enabled) else it }
+        mcpRegistryStore.saveComponents(updated)
+        _uiState.update { it.copy(mcpComponents = updated) }
+    }
+
+    fun discoverMcpTools(component: McpComponent) {
+        _uiState.update { it.copy(mcpBusy = true, bannerFeedback = "Discovering tools on '${component.name}'...") }
+        viewModelScope.launch {
+            val secret = mcpRegistryStore.loadAuthSecret(component.id)
+            val res = mcpClient.discoverTools(component, secret)
+            res.onSuccess { (tools, caps) ->
+                val updated = _uiState.value.mcpComponents.map {
+                    if (it.id == component.id) it.copy(
+                        tools = tools.ifEmpty { it.tools },
+                        capabilities = caps.ifEmpty { it.capabilities },
+                        healthStatus = "healthy",
+                        lastCheckedAt = formatNow()
+                    ) else it
+                }
+                mcpRegistryStore.saveComponents(updated)
+                _uiState.update {
+                    it.copy(
+                        mcpBusy = false,
+                        mcpComponents = updated,
+                        bannerFeedback = "Discovered ${tools.size} tool(s) on '${component.name}'."
+                    )
+                }
+                recordEvent("MCP discovered ${tools.size} tools on ${component.name}")
+            }.onFailure { err ->
+                val updated = _uiState.value.mcpComponents.map {
+                    if (it.id == component.id) it.copy(healthStatus = "error", lastCheckedAt = formatNow()) else it
+                }
+                mcpRegistryStore.saveComponents(updated)
+                _uiState.update {
+                    it.copy(mcpBusy = false, mcpComponents = updated, bannerFeedback = "MCP discover failed: ${err.message}")
+                }
+            }
+        }
+    }
+
+    fun invokeMcpTool(component: McpComponent, tool: McpToolDescriptor, argsJson: String) {
+        _uiState.update { it.copy(mcpBusy = true) }
+        viewModelScope.launch {
+            val secret = mcpRegistryStore.loadAuthSecret(component.id)
+            val result = mcpClient.invokeTool(component, tool, argsJson, secret)
+            _uiState.update {
+                it.copy(
+                    mcpBusy = false,
+                    lastMcpResult = result,
+                    bannerFeedback = "${tool.name}: ${if (result.success) "OK" else "ERR"} (${result.latencyMs}ms)"
+                )
+            }
+            recordEvent("Invoked MCP tool ${tool.name} (${if (result.success) "OK" else "ERR"})")
+        }
+    }
+
+    fun importMcpManifest(jsonText: String) {
+        mcpRegistryStore.importManifestJson(jsonText).onSuccess { imported ->
+            val merged = _uiState.value.mcpComponents + imported
+            mcpRegistryStore.saveComponents(merged)
+            _uiState.update {
+                it.copy(mcpComponents = merged, bannerFeedback = "Imported ${imported.size} MCP component(s).")
+            }
+            recordEvent("Imported ${imported.size} MCP component(s)")
+        }.onFailure { err ->
+            showBanner("MCP import failed: ${err.message}")
+        }
+    }
+
+    fun exportMcpManifest(): String = mcpRegistryStore.exportManifestJson(_uiState.value.mcpComponents)
+
+    // --- CLI / Web / Remote IDE Hub ---
+
+    fun saveDevSystem(preset: DevSystemPreset) {
+        val current = _uiState.value.devSystems
+        val updated = if (current.any { it.id == preset.id }) {
+            current.map { if (it.id == preset.id) preset else it }
+        } else {
+            current + preset
+        }
+        devWorkspaceStore.saveSystems(updated)
+        _uiState.update { it.copy(devSystems = updated, bannerFeedback = "Saved dev system '${preset.name}'.") }
+    }
+
+    fun deleteDevSystem(id: String) {
+        val updated = _uiState.value.devSystems.filterNot { it.id == id }
+        devWorkspaceStore.saveSystems(updated)
+        _uiState.update { it.copy(devSystems = updated, bannerFeedback = "Removed custom dev system.") }
+    }
+
+    fun resetDevSystems() {
+        val defaults = devWorkspaceStore.resetToDefaults()
+        _uiState.update { it.copy(devSystems = defaults, bannerFeedback = "Reset dev/IDE presets to defaults.") }
+    }
+
+    fun exposeDevSystemAsMcp(preset: DevSystemPreset) {
+        val compId = "dev_mcp_${preset.id}"
+        val toolList = buildList {
+            if (preset.commandTemplate.isNotBlank()) {
+                add(McpToolDescriptor("run_${preset.id}", "Queue ${preset.name} command via approval gate.", """{"type":"object","properties":{"prompt":{"type":"string"}}}""", compId, preset.name, false))
+            }
+            if (preset.healthCheckCmd.isNotBlank()) {
+                add(McpToolDescriptor("check_${preset.id}", "Check ${preset.name} CLI version.", """{"type":"object","properties":{}}""", compId, preset.name, true))
+            }
+        }.ifEmpty {
+            listOf(McpToolDescriptor("open_${preset.id}", "Reference ${preset.name} (${preset.launchUrl})", """{"type":"object"}""", compId, preset.name, true))
+        }
+        val comp = McpComponent(
+            id = compId,
+            name = "${preset.name} Bridge",
+            description = "Auto-registered from Dev & IDE Hub (${preset.vendor}).",
+            endpointUrl = _uiState.value.serverConfig.baseUrl.takeIf { it.isNotBlank() }?.let { "${it.trimEnd('/')}/mcp" }.orEmpty(),
+            componentType = McpComponentType.AGENT_TOOL,
+            authType = McpAuthType.BEARER_KEYSTORE,
+            capabilities = preset.tags,
+            tools = toolList
+        )
+        saveMcpComponent(comp, null)
+        showBanner("Registered '${preset.name}' as an MCP bridge component.")
+    }
+
+    // --- Multi-Host Tailscale Profiles ---
+
+    fun saveServerProfile(label: String, config: ServerConfig) {
+        val clean = label.trim().take(28)
+        if (clean.isEmpty() || config.host.isBlank()) return
+        val profile = ServerProfile(
+            id = "prof_${UUID.randomUUID().toString().take(8)}",
+            label = clean,
+            host = config.host.trim(),
+            port = config.port,
+            authToken = config.authToken,
+            approvalToken = config.approvalToken
+        )
+        val updated = (_uiState.value.serverProfiles + profile).take(15)
+        configStore.saveProfiles(updated)
+        configStore.saveActiveProfileId(profile.id)
+        _uiState.update { it.copy(serverProfiles = updated, activeProfileId = profile.id, bannerFeedback = "Saved host profile '$clean'.") }
+    }
+
+    fun switchServerProfile(profile: ServerProfile) {
+        configStore.saveActiveProfileId(profile.id)
+        _uiState.update { it.copy(activeProfileId = profile.id) }
+        saveAndConnect(profile.toServerConfig())
+    }
+
+    fun deleteServerProfile(profileId: String) {
+        val updated = _uiState.value.serverProfiles.filterNot { it.id == profileId }
+        configStore.saveProfiles(updated)
+        _uiState.update {
+            it.copy(
+                serverProfiles = updated,
+                activeProfileId = if (it.activeProfileId == profileId) null else it.activeProfileId
+            )
+        }
+    }
+
+    // --- Diagnostic Baselines & Playbooks ---
+
+    fun saveDiagnosticBaseline(output: DiagnosticOutput) {
+        val baseline = DiagnosticBaseline(output.command, output.stdout, formatNow())
+        val updated = _uiState.value.baselines + (output.command to baseline)
+        configStore.saveBaselines(updated)
+        _uiState.update { it.copy(baselines = updated, bannerFeedback = "Saved baseline for '${output.command}'.") }
+    }
+
+    fun computeBaselineDiff(output: DiagnosticOutput): List<DiffLine> {
+        val base = _uiState.value.baselines[output.command] ?: return emptyList()
+        return ExactMatchPatcher.computeLineDiff(base.stdoutSnapshot, output.stdout)
+    }
+
+    fun addPlaybook(playbook: WorkflowPlaybook) {
+        val updated = (_uiState.value.playbooks + playbook).take(25)
+        configStore.savePlaybooks(updated)
+        _uiState.update { it.copy(playbooks = updated, bannerFeedback = "Saved playbook '${playbook.name}'.") }
+    }
+
+    fun deletePlaybook(id: String) {
+        val updated = _uiState.value.playbooks.filterNot { it.id == id }
+        configStore.savePlaybooks(updated)
+        _uiState.update { it.copy(playbooks = updated) }
+    }
+
+    fun appendPlaybookLog(line: String) {
+        _uiState.update { it.copy(playbookExecutionLog = (it.playbookExecutionLog + line).takeLast(30)) }
+    }
+
+    fun clearPlaybookLog() {
+        _uiState.update { it.copy(playbookExecutionLog = emptyList()) }
+    }
+
+    // --- Background Monitor & Widget ---
+
+    fun toggleBackgroundMonitor(enabled: Boolean) {
+        configStore.setBackgroundMonitorEnabled(enabled)
+        GovernanceMonitorWorker.setScheduled(getApplication(), enabled)
+        _uiState.update {
+            it.copy(
+                backgroundMonitorEnabled = enabled,
+                bannerFeedback = if (enabled) "15-min background Tailscale monitor enabled." else "Background monitor paused."
+            )
+        }
+        pushWidgetSummary()
+    }
+
+    fun pushWidgetSummary(activeProviderLabel: String = "Gemini") {
+        val s = _uiState.value
+        val hostPart = if (s.isLiveConnected) s.serverConfig.host else "Preview"
+        val pending = if (s.isLiveConnected) s.pendingJobs.size else s.localPreviewJobs.count { it.status == "pending_approval" }
+        CommandCenterWidgetProvider.updateStatusSummary(getApplication(), "$hostPart · $pending pending · $activeProviderLabel")
+    }
+
+    // --- Network Services, USB / External Drives & Automated Backups ---
+
+    fun refreshHardwareSnapshot() {
+        val app = getApplication<Application>()
+        val snap = NetworkAndUsbDetector.inspectAll(app)
+        _uiState.update {
+            it.copy(
+                hardwareSnapshot = snap,
+                localTailscaleIp = snap.network.tailscaleIp ?: it.localTailscaleIp,
+                bannerFeedback = "Scanned: ${snap.network.primaryTransport} · ${snap.usbDevices.size} USB · ${snap.storageVolumes.count { v -> v.isRemovable }} external drive(s)."
+            )
+        }
+        if (_uiState.value.backupSettings.autoBackupOnUsbAttach && snap.usbDevices.any { it.isStorage }) {
+            val usbTargets = _uiState.value.backupTargets.filter { it.enabled && it.kind == com.example.model.BackupTargetKind.USB_EXTERNAL }
+            if (usbTargets.isNotEmpty()) {
+                showBanner("USB storage detected! Ready to back up to ${usbTargets.size} linked drive target(s).")
+            }
+        }
+    }
+
+    fun addBackupTarget(target: BackupTarget) {
+        val app = getApplication<Application>()
+        BackupAutomationStore.takePersistablePermission(app, android.net.Uri.parse(target.treeUri))
+        val updated = (_uiState.value.backupTargets + target).take(15)
+        backupStore.saveTargets(updated)
+        _uiState.update { it.copy(backupTargets = updated, bannerFeedback = "Linked backup target '${target.label}'.") }
+        recordEvent("Linked backup target: ${target.label}")
+    }
+
+    fun toggleBackupTarget(targetId: String, enabled: Boolean) {
+        val updated = _uiState.value.backupTargets.map { if (it.id == targetId) it.copy(enabled = enabled) else it }
+        backupStore.saveTargets(updated)
+        _uiState.update { it.copy(backupTargets = updated) }
+    }
+
+    fun deleteBackupTarget(targetId: String) {
+        val updated = _uiState.value.backupTargets.filterNot { it.id == targetId }
+        backupStore.saveTargets(updated)
+        _uiState.update { it.copy(backupTargets = updated, bannerFeedback = "Removed backup target.") }
+    }
+
+    fun updateBackupSettings(settings: BackupAutomationSettings) {
+        backupStore.saveSettings(settings)
+        BackupAutomationWorker.applySchedule(getApplication(), settings)
+        _uiState.update { it.copy(backupSettings = settings) }
+    }
+
+    fun runBackupTargetNow(target: BackupTarget, extraVaultMarkdown: String = "", extraAuditSummary: String = "") {
+        _uiState.update { it.copy(isBusy = true, bannerFeedback = "Backing up to '${target.label}'...") }
+        viewModelScope.launch {
+            val log = withContext(Dispatchers.IO) {
+                BackupAutomationStore.writeBackupToTarget(getApplication(), target, extraVaultMarkdown, extraAuditSummary)
+            }
+            backupStore.appendHistory(log)
+            val updatedTargets = _uiState.value.backupTargets.map {
+                if (it.id == target.id) it.copy(
+                    lastRunAt = log.timestamp,
+                    lastStatus = if (log.success) "OK · ${NetworkAndUsbDetector.formatBytes(log.sizeBytes)}" else "ERR: ${log.message.take(40)}",
+                    lastSizeBytes = log.sizeBytes
+                ) else it
+            }
+            backupStore.saveTargets(updatedTargets)
+            _uiState.update {
+                it.copy(
+                    isBusy = false,
+                    backupTargets = updatedTargets,
+                    backupHistory = backupStore.loadHistory(),
+                    bannerFeedback = if (log.success) "Backup saved to '${target.label}' (${NetworkAndUsbDetector.formatBytes(log.sizeBytes)})." else "Backup error: ${log.message}"
+                )
+            }
+        }
+    }
+
+    fun runAllBackupsNow(extraVaultMarkdown: String = "", extraAuditSummary: String = "") {
+        val enabledTargets = _uiState.value.backupTargets.filter { it.enabled }
+        if (enabledTargets.isEmpty()) {
+            showBanner("No enabled backup targets yet.")
+            return
+        }
+        _uiState.update { it.copy(isBusy = true, bannerFeedback = "Running ${enabledTargets.size} backup(s)...") }
+        viewModelScope.launch {
+            val logs = withContext(Dispatchers.IO) {
+                enabledTargets.map { t ->
+                    val log = BackupAutomationStore.writeBackupToTarget(getApplication(), t, extraVaultMarkdown, extraAuditSummary)
+                    backupStore.appendHistory(log)
+                    t.id to log
+                }
+            }
+            val logMap = logs.toMap()
+            val updatedTargets = _uiState.value.backupTargets.map { t ->
+                val l = logMap[t.id]
+                if (l != null) t.copy(
+                    lastRunAt = l.timestamp,
+                    lastStatus = if (l.success) "OK · ${NetworkAndUsbDetector.formatBytes(l.sizeBytes)}" else "ERR: ${l.message.take(40)}",
+                    lastSizeBytes = l.sizeBytes
+                ) else t
+            }
+            backupStore.saveTargets(updatedTargets)
+            val okCount = logs.count { it.second.success }
+            _uiState.update {
+                it.copy(
+                    isBusy = false,
+                    backupTargets = updatedTargets,
+                    backupHistory = backupStore.loadHistory(),
+                    bannerFeedback = "Completed $okCount/${enabledTargets.size} backup(s)."
+                )
             }
         }
     }

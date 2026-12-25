@@ -1,8 +1,13 @@
 package com.example.ui.screens
 
+import android.Manifest
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -17,6 +22,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.Button
@@ -28,6 +34,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -54,6 +61,7 @@ import com.example.domain.BiometricGate
 import com.example.domain.TailscaleSecurity
 import com.example.model.ConnectionState
 import com.example.model.ServerConfig
+import com.example.model.ServerProfile
 import com.example.ui.theme.CommandColors
 
 @Composable
@@ -62,6 +70,13 @@ fun ServerSettingsDialog(
     localTailscaleIp: String?,
     pollIntervalSeconds: Int,
     connectionState: ConnectionState,
+    profiles: List<ServerProfile> = emptyList(),
+    activeProfileId: String? = null,
+    backgroundMonitorEnabled: Boolean = false,
+    onSaveProfile: (String, ServerConfig) -> Unit = { _, _ -> },
+    onSwitchProfile: (ServerProfile) -> Unit = {},
+    onDeleteProfile: (String) -> Unit = {},
+    onToggleBackgroundMonitor: (Boolean) -> Unit = {},
     onDismiss: () -> Unit,
     onSaveAndConnect: (ServerConfig) -> Unit,
     onPollIntervalChange: (Int) -> Unit,
@@ -79,6 +94,11 @@ fun ServerSettingsDialog(
     var approvalToken by remember(currentConfig) { mutableStateOf(currentConfig.approvalToken) }
     var showBearer by remember { mutableStateOf(false) }
     var showApproval by remember { mutableStateOf(false) }
+    var profileLabel by remember { mutableStateOf("") }
+
+    val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { _ ->
+        onToggleBackgroundMonitor(true)
+    }
 
     val portInt = portText.toIntOrNull() ?: 0
     val hostValid = host.isBlank() || TailscaleSecurity.isAllowedServerHost(host)
@@ -154,6 +174,72 @@ fun ServerSettingsDialog(
                             onClick = { onPollIntervalChange(sec) },
                             label = { Text(label) }
                         )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Background Monitor (15m)", style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold), color = c.textPrimary)
+                        Text("Alert on pending approvals & update widget.", style = MaterialTheme.typography.labelSmall, color = c.textMuted)
+                    }
+                    Switch(
+                        checked = backgroundMonitorEnabled,
+                        onCheckedChange = { enabled ->
+                            if (enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            } else {
+                                onToggleBackgroundMonitor(enabled)
+                            }
+                        },
+                        modifier = Modifier.testTag("settings_bg_monitor_switch")
+                    )
+                }
+                if (profiles.isNotEmpty()) {
+                    Text("Saved Host Profiles", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold), color = c.textSecondary)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        profiles.forEach { prof ->
+                            FilterChip(
+                                selected = prof.id == activeProfileId,
+                                onClick = { onSwitchProfile(prof) },
+                                label = { Text("${prof.label} (${prof.host})") }
+                            )
+                            IconButton(onClick = { onDeleteProfile(prof.id) }) {
+                                Icon(Icons.Outlined.DeleteOutline, contentDescription = "Delete profile ${prof.label}", tint = c.risk, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = profileLabel,
+                        onValueChange = { profileLabel = it },
+                        label = { Text("Save as profile (e.g. Home Lab)") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            onSaveProfile(
+                                profileLabel,
+                                ServerConfig(host.trim(), portInt, authToken.trim(), approvalToken.trim())
+                            )
+                            profileLabel = ""
+                        },
+                        enabled = profileLabel.isNotBlank() && host.isNotBlank(),
+                        border = BorderStroke(1.dp, c.accent)
+                    ) {
+                        Text("Save", color = c.accent)
                     }
                 }
                 OutlinedTextField(

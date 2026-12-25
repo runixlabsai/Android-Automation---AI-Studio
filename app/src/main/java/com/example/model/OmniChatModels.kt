@@ -10,7 +10,10 @@ enum class VaultSubTab(val label: String) {
     NOTES("Notes"),
     EXTRACT("Extract"),
     AGENTS("Agents"),
-    GRAPH("Graph")
+    GRAPH("Graph"),
+    MCP("MCP"),
+    DEV("IDE"),
+    IO("I/O")
 }
 
 enum class SecurityClearance(val wireValue: String, val label: String) {

@@ -10,17 +10,28 @@ import com.example.data.OmniChatAiService
 import com.example.data.OmniChatRepository
 import com.example.domain.CompressionEngine
 import com.example.domain.PiiMasker
+import com.example.domain.RagMatchResult
+import com.example.domain.SemanticRagEngine
+import com.example.domain.VaultConflictHint
 import com.example.model.AgentPersona
 import com.example.model.AiProvider
+import com.example.model.ArenaReply
 import com.example.model.BatchExtractionResult
 import com.example.model.ChatMessage
+import com.example.model.ChatThread
 import com.example.model.ExtractionRecord
 import com.example.model.GraphEdge
 import com.example.model.GraphNode
+import com.example.model.ParsedVaultArchive
+import com.example.model.PromptTemplate
+import com.example.model.ProviderUsageStats
 import com.example.model.SecurityClearance
 import com.example.model.UserAbacProfile
 import com.example.model.VaultNote
 import com.example.model.VaultSubTab
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import java.util.UUID
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
@@ -46,6 +57,18 @@ data class OmniChatUiState(
     val activeProvider: AiProvider = AiProvider.GEMINI,
     val selectedModels: Map<AiProvider, String> = AiProvider.entries.associateWith { it.defaultModel },
     val configuredProviders: Map<AiProvider, Boolean> = mapOf(AiProvider.GEMINI to true),
+    val autoFallbackEnabled: Boolean = true,
+    val providerUsage: Map<AiProvider, ProviderUsageStats> = emptyMap(),
+    val lastKeyTestStatus: Map<AiProvider, String> = emptyMap(),
+    // Arena compare mode
+    val arenaMode: Boolean = false,
+    val arenaProviders: Set<AiProvider> = setOf(AiProvider.GEMINI),
+    val arenaReplies: List<ArenaReply> = emptyList(),
+    val isArenaRunning: Boolean = false,
+    // Chat threads & Prompt library
+    val threads: List<ChatThread> = emptyList(),
+    val activeThreadId: String = "thread_main",
+    val prompts: List<PromptTemplate> = emptyList(),
     // Chat controls
     val selectedAgentId: String? = null,
     val chatInput: String = "",
@@ -70,7 +93,9 @@ data class OmniChatUiState(
     // Graph selection & filters
     val selectedNodeId: String? = null,
     val graphSearchQuery: String = "",
-    val graphTypeFilter: String = "ALL"
+    val graphTypeFilter: String = "ALL",
+    // Vault conflict hints
+    val vaultConflicts: List<VaultConflictHint> = emptyList()
 ) {
     val activeAgent: AgentPersona?
         get() = agents.firstOrNull { it.id == selectedAgentId && it.active }
@@ -78,6 +103,11 @@ data class OmniChatUiState(
 
     val activeModel: String
         get() = selectedModels[activeProvider] ?: activeProvider.defaultModel
+
+    val previewRagMatches: RagMatchResult
+        get() = if (useRagContext && chatInput.trim().length >= 3) {
+            SemanticRagEngine.retrieve(chatInput, notes, graphNodes, topNotes = 2, topNodes = 3)
+        } else RagMatchResult(emptyList(), emptyList(), "", emptyList())
 }
 
 /**
@@ -104,19 +134,195 @@ class OmniChatViewModel(
         }
     }
 
-    private fun loadInitialState(): OmniChatUiState = OmniChatUiState(
-        activeProvider = providerKeyStore.loadActiveProvider(),
-        selectedModels = AiProvider.entries.associateWith { providerKeyStore.loadSelectedModel(it) },
-        configuredProviders = providerKeyStore.configuredMap()
-    )
+    private fun loadInitialState(): OmniChatUiState {
+        val loadedThreads = providerKeyStore.loadThreads()
+        return OmniChatUiState(
+            activeProvider = providerKeyStore.loadActiveProvider(),
+            selectedModels = AiProvider.entries.associateWith { providerKeyStore.loadSelectedModel(it) },
+            configuredProviders = providerKeyStore.configuredMap(),
+            autoFallbackEnabled = providerKeyStore.isAutoFallbackEnabled(),
+            providerUsage = providerKeyStore.loadUsageStats(),
+            threads = loadedThreads,
+            activeThreadId = loadedThreads.firstOrNull()?.id ?: "thread_main",
+            prompts = providerKeyStore.loadPrompts()
+        )
+    }
 
     fun refreshProviderConfig() {
         _uiState.update {
             it.copy(
                 activeProvider = providerKeyStore.loadActiveProvider(),
                 selectedModels = AiProvider.entries.associateWith { p -> providerKeyStore.loadSelectedModel(p) },
-                configuredProviders = providerKeyStore.configuredMap()
+                configuredProviders = providerKeyStore.configuredMap(),
+                autoFallbackEnabled = providerKeyStore.isAutoFallbackEnabled(),
+                providerUsage = providerKeyStore.loadUsageStats()
             )
+        }
+    }
+
+    fun toggleAutoFallback(enabled: Boolean) {
+        providerKeyStore.setAutoFallbackEnabled(enabled)
+        _uiState.update { it.copy(autoFallbackEnabled = enabled) }
+    }
+
+    fun testProviderKey(provider: AiProvider, model: String, rawKey: String) {
+        _uiState.update {
+            it.copy(lastKeyTestStatus = it.lastKeyTestStatus + (provider to "Testing..."))
+        }
+        viewModelScope.launch {
+            val res = multiProviderClient.testApiKey(provider, model, rawKey)
+            val msg = res.getOrElse { "ERR: ${it.message?.take(60) ?: "Failed"}" }
+            _uiState.update {
+                it.copy(
+                    lastKeyTestStatus = it.lastKeyTestStatus + (provider to msg),
+                    statusBanner = "${provider.displayName} key check: $msg"
+                )
+            }
+        }
+    }
+
+    // --- Arena Compare Mode ---
+
+    fun toggleArenaMode(enabled: Boolean) {
+        _uiState.update {
+            val configured = it.configuredProviders.filterValues { ok -> ok }.keys
+            it.copy(
+                arenaMode = enabled,
+                arenaProviders = if (it.arenaProviders.size >= 2) it.arenaProviders else configured.take(2).toSet().ifEmpty { setOf(AiProvider.GEMINI) }
+            )
+        }
+    }
+
+    fun toggleArenaProvider(provider: AiProvider) {
+        _uiState.update { current ->
+            val next = if (provider in current.arenaProviders) {
+                current.arenaProviders - provider
+            } else {
+                current.arenaProviders + provider
+            }
+            current.copy(arenaProviders = next.ifEmpty { setOf(provider) })
+        }
+    }
+
+    fun sendArenaPrompt(overridePrompt: String? = null) {
+        val state = _uiState.value
+        val raw = (overridePrompt ?: state.chatInput).trim()
+        if (raw.isEmpty() || state.isArenaRunning) return
+        val targets = state.arenaProviders.filter { state.configuredProviders[it] == true }.ifEmpty { listOf(AiProvider.GEMINI) }
+        val masked = if (state.piiMaskEnabled) PiiMasker.mask(raw).maskedText else raw
+        val rag = if (state.useRagContext) SemanticRagEngine.retrieve(masked, state.notes, state.graphNodes) else null
+        val sysPrompt = buildSystemPrompt(state.activeAgent, rag?.contextText.orEmpty())
+
+        _uiState.update {
+            it.copy(
+                chatInput = if (overridePrompt == null) "" else it.chatInput,
+                isArenaRunning = true,
+                arenaReplies = emptyList(),
+                statusBanner = "Comparing ${targets.size} provider(s)..."
+            )
+        }
+
+        viewModelScope.launch {
+            val replies = targets.map { provider ->
+                async {
+                    val start = System.currentTimeMillis()
+                    val modelName = state.selectedModels[provider] ?: provider.defaultModel
+                    runCatching {
+                        if (provider == AiProvider.GEMINI) {
+                            val text = aiService.streamChatTurn(
+                                userMessage = masked,
+                                historyMessages = emptyList(),
+                                activeAgent = state.activeAgent,
+                                ragContext = rag?.contextText.orEmpty(),
+                                attachedImage = null,
+                                preferredModel = modelName,
+                                onChunk = {}
+                            )
+                            val elapsed = System.currentTimeMillis() - start
+                            providerKeyStore.recordUsage(provider, elapsed, (masked.length + text.length) / 4L, false)
+                            ArenaReply(provider, modelName, text, elapsed, rag?.citations.orEmpty())
+                        } else {
+                            val key = providerKeyStore.loadApiKey(provider)
+                            val res = multiProviderClient.sendChat(provider, modelName, key, sysPrompt, emptyList(), masked).getOrThrow()
+                            val elapsed = System.currentTimeMillis() - start
+                            providerKeyStore.recordUsage(provider, elapsed, (masked.length + res.text.length) / 4L, false)
+                            ArenaReply(provider, res.modelUsed, res.text, elapsed, (rag?.citations.orEmpty() + res.citations).distinct())
+                        }
+                    }.getOrElse { err ->
+                        val elapsed = System.currentTimeMillis() - start
+                        providerKeyStore.recordUsage(provider, elapsed, 0L, true)
+                        ArenaReply(provider, modelName, "", elapsed, emptyList(), err.message ?: "Request failed")
+                    }
+                }
+            }.awaitAll()
+
+            _uiState.update {
+                it.copy(
+                    isArenaRunning = false,
+                    arenaReplies = replies,
+                    providerUsage = providerKeyStore.loadUsageStats(),
+                    statusBanner = "Arena comparison finished (${replies.size} replies)."
+                )
+            }
+        }
+    }
+
+    // --- Chat Threads & Prompt Library ---
+
+    fun createThread(title: String) {
+        val clean = title.trim().take(32).ifBlank { "Ops Thread ${(_uiState.value.threads.size + 1)}" }
+        val thread = ChatThread("thread_${UUID.randomUUID().toString().take(8)}", clean, _uiState.value.selectedAgentId)
+        val updated = listOf(thread) + _uiState.value.threads
+        providerKeyStore.saveThreads(updated)
+        _uiState.update { it.copy(threads = updated, activeThreadId = thread.id, statusBanner = "Created thread '$clean'.") }
+    }
+
+    fun selectThread(threadId: String) {
+        val thread = _uiState.value.threads.firstOrNull { it.id == threadId } ?: return
+        _uiState.update { it.copy(activeThreadId = threadId, selectedAgentId = thread.agentId ?: it.selectedAgentId) }
+    }
+
+    fun deleteThread(threadId: String) {
+        val kept = _uiState.value.threads.filterNot { it.id == threadId }
+        if (kept.isEmpty()) return
+        providerKeyStore.saveThreads(kept)
+        _uiState.update {
+            it.copy(
+                threads = kept,
+                activeThreadId = if (it.activeThreadId == threadId) kept.first().id else it.activeThreadId
+            )
+        }
+    }
+
+    fun addPromptTemplate(label: String, prompt: String) {
+        val cleanLabel = label.trim().take(28)
+        val cleanPrompt = prompt.trim().take(1500)
+        if (cleanLabel.isEmpty() || cleanPrompt.isEmpty()) return
+        val updated = (_uiState.value.prompts + PromptTemplate("pmt_${UUID.randomUUID().toString().take(8)}", cleanLabel, cleanPrompt)).take(30)
+        providerKeyStore.savePrompts(updated)
+        _uiState.update { it.copy(prompts = updated, statusBanner = "Saved prompt '$cleanLabel'.") }
+    }
+
+    fun deletePromptTemplate(id: String) {
+        val updated = _uiState.value.prompts.filterNot { it.id == id }
+        providerKeyStore.savePrompts(updated)
+        _uiState.update { it.copy(prompts = updated) }
+    }
+
+    fun restoreVaultNotesFromArchive(parsed: ParsedVaultArchive) {
+        if (parsed.notes.isEmpty()) {
+            _uiState.update { it.copy(statusBanner = "No structured notes found in archive.") }
+            return
+        }
+        viewModelScope.launch {
+            var restored = 0
+            parsed.notes.take(40).forEach { n ->
+                repository.saveNote(null, n.title, n.body, listOf("restored"), n.departmentCode, n.clearance, "restore")
+                    .onSuccess { restored++ }
+            }
+            _uiState.update {
+                it.copy(statusBanner = "Restored $restored note(s) from .zlib archive to Vault.")
+            }
         }
     }
 
@@ -171,7 +377,8 @@ class OmniChatViewModel(
 
     private fun startObservers() {
         observeStream("notes", repository.observeNotes()) { list ->
-            _uiState.update { it.copy(notes = list, syncError = null) }
+            val conflicts = SemanticRagEngine.detectPotentialConflicts(list)
+            _uiState.update { it.copy(notes = list, vaultConflicts = conflicts, syncError = null) }
         }
         observeStream("agents", repository.observeAgents()) { list ->
             _uiState.update { current ->
@@ -349,43 +556,32 @@ class OmniChatViewModel(
                     _uiState.update { it.copy(statusBanner = "Failed to save message: ${err.message}") }
                 }
 
+            val startedMs = System.currentTimeMillis()
+            var usedProvider = provider
             try {
-                val replyText: String
-                val webCitations: List<String>
+                val (replyText, webCitations) = runProviderWithOptionalFallback(
+                    primary = provider,
+                    primaryModel = modelName,
+                    agent = agent,
+                    ragContext = ragContext,
+                    history = state.chatMessages,
+                    prompt = promptToSend,
+                    image = imageToSend,
+                    allowFallback = state.autoFallbackEnabled,
+                    onUsedProvider = { usedProvider = it }
+                )
 
-                if (provider == AiProvider.GEMINI) {
-                    replyText = aiService.streamChatTurn(
-                        userMessage = promptToSend,
-                        historyMessages = state.chatMessages,
-                        activeAgent = agent,
-                        ragContext = ragContext,
-                        attachedImage = imageToSend,
-                        preferredModel = modelName,
-                        onChunk = { accumulated ->
-                            _uiState.update { it.copy(streamingReplyText = accumulated) }
-                        }
-                    )
-                    webCitations = emptyList()
-                } else {
-                    val baseSystem = buildSystemPrompt(agent, ragContext)
-                    val apiKey = providerKeyStore.loadApiKey(provider)
-                    val res = multiProviderClient.sendChat(
-                        provider = provider,
-                        model = modelName,
-                        apiKey = apiKey,
-                        systemPrompt = baseSystem,
-                        history = state.chatMessages,
-                        userMessage = promptToSend,
-                        attachedImage = imageToSend
-                    ).getOrThrow()
-                    replyText = res.text
-                    webCitations = res.citations
-                }
+                val elapsed = System.currentTimeMillis() - startedMs
+                val estTokens = (promptToSend.length + replyText.length) / 4L
+                providerKeyStore.recordUsage(usedProvider, elapsed, estTokens, replyText.isBlank())
 
                 if (replyText.isNotBlank()) {
                     val allCitations = (ragCitations + webCitations).distinct().take(12)
                     val citationKey = replyText.trim().take(48)
-                    repository.addChatMessage("model", replyText, agentId, providerLabel, 0)
+                    val effectiveLabel = if (usedProvider != provider) {
+                        "$agentDisplay · ${usedProvider.displayName} (fallback)"
+                    } else providerLabel
+                    repository.addChatMessage("model", replyText, agentId, effectiveLabel, 0)
                         .onFailure { err ->
                             _uiState.update { it.copy(statusBanner = "Reply received, save failed: ${err.message}") }
                         }
@@ -393,9 +589,13 @@ class OmniChatViewModel(
                         current.copy(
                             isAiStreaming = false,
                             streamingReplyText = "",
+                            providerUsage = providerKeyStore.loadUsageStats(),
                             citationsByMessageKey = if (allCitations.isNotEmpty()) {
                                 current.citationsByMessageKey + (citationKey to allCitations)
-                            } else current.citationsByMessageKey
+                            } else current.citationsByMessageKey,
+                            statusBanner = if (usedProvider != provider) {
+                                "${provider.displayName} failed; auto-switched to ${usedProvider.displayName}."
+                            } else current.statusBanner
                         )
                     }
                 } else {
@@ -403,32 +603,98 @@ class OmniChatViewModel(
                         it.copy(
                             isAiStreaming = false,
                             streamingReplyText = "",
-                            statusBanner = "${provider.displayName} returned an empty response."
+                            providerUsage = providerKeyStore.loadUsageStats(),
+                            statusBanner = "${usedProvider.displayName} returned an empty response."
                         )
                     }
                 }
             } catch (e: TimeoutCancellationException) {
+                providerKeyStore.recordUsage(usedProvider, System.currentTimeMillis() - startedMs, 0L, true)
                 Log.e(OMNI_VM_TAG, "Chat timed out after fallback", e)
                 _uiState.update {
                     it.copy(
                         isAiStreaming = false,
                         streamingReplyText = "",
-                        statusBanner = "${provider.displayName} request timed out. Please retry."
+                        providerUsage = providerKeyStore.loadUsageStats(),
+                        statusBanner = "${usedProvider.displayName} request timed out. Please retry."
                     )
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(OMNI_VM_TAG, "Chat request failed (${provider.displayName})", e)
+                providerKeyStore.recordUsage(usedProvider, System.currentTimeMillis() - startedMs, 0L, true)
+                Log.e(OMNI_VM_TAG, "Chat request failed (${usedProvider.displayName})", e)
                 _uiState.update {
                     it.copy(
                         isAiStreaming = false,
                         streamingReplyText = "",
-                        statusBanner = "${provider.displayName} error: ${e.localizedMessage ?: "Request failed."}"
+                        providerUsage = providerKeyStore.loadUsageStats(),
+                        statusBanner = "${usedProvider.displayName} error: ${e.localizedMessage ?: "Request failed."}"
                     )
                 }
             }
         }
+    }
+
+    private suspend fun runProviderWithOptionalFallback(
+        primary: AiProvider,
+        primaryModel: String,
+        agent: AgentPersona?,
+        ragContext: String,
+        history: List<ChatMessage>,
+        prompt: String,
+        image: Bitmap?,
+        allowFallback: Boolean,
+        onUsedProvider: (AiProvider) -> Unit
+    ): Pair<String, List<String>> {
+        val candidates = if (allowFallback) {
+            listOf(primary) + AiProvider.entries.filter {
+                it != primary && (!it.requiresApiKey || providerKeyStore.loadApiKey(it).length >= 12)
+            }
+        } else listOf(primary)
+
+        var lastError: Throwable? = null
+        for (candidate in candidates) {
+            onUsedProvider(candidate)
+            val model = if (candidate == primary) primaryModel else providerKeyStore.loadSelectedModel(candidate)
+            try {
+                if (candidate == AiProvider.GEMINI) {
+                    val text = aiService.streamChatTurn(
+                        userMessage = prompt,
+                        historyMessages = history,
+                        activeAgent = agent,
+                        ragContext = ragContext,
+                        attachedImage = image,
+                        preferredModel = model,
+                        onChunk = { accumulated -> _uiState.update { it.copy(streamingReplyText = accumulated) } }
+                    )
+                    return text to emptyList()
+                } else {
+                    val baseSystem = buildSystemPrompt(agent, ragContext)
+                    val apiKey = providerKeyStore.loadApiKey(candidate)
+                    val res = multiProviderClient.streamChat(
+                        provider = candidate,
+                        model = model,
+                        apiKey = apiKey,
+                        systemPrompt = baseSystem,
+                        history = history,
+                        userMessage = prompt,
+                        attachedImage = image,
+                        onChunk = { accumulated -> _uiState.update { it.copy(streamingReplyText = accumulated) } }
+                    ).getOrThrow()
+                    return res.text to res.citations
+                }
+            } catch (ce: CancellationException) {
+                if (ce is TimeoutCancellationException) {
+                    lastError = ce
+                    continue
+                }
+                throw ce
+            } catch (t: Throwable) {
+                lastError = t
+            }
+        }
+        throw lastError ?: IllegalStateException("No AI provider responded.")
     }
 
     private fun buildSystemPrompt(activeAgent: AgentPersona?, ragContext: String): String {
@@ -465,36 +731,8 @@ class OmniChatViewModel(
         state: OmniChatUiState,
         query: String
     ): Pair<String, List<String>> {
-        val terms = query.lowercase().split(Regex("\\W+")).filter { it.length >= 3 }.toSet()
-        val matchedNotes = state.notes.sortedByDescending { note ->
-            val hay = "${note.title} ${note.body} ${note.tags.joinToString(" ")}".lowercase()
-            terms.count { it in hay }
-        }.take(3)
-        val matchedNodes = state.graphNodes.sortedByDescending { node ->
-            val hay = "${node.label} ${node.entityType} ${node.description}".lowercase()
-            terms.count { it in hay }
-        }.take(5)
-
-        val citations = buildList {
-            matchedNotes.forEach { add("Note: ${it.title}") }
-            matchedNodes.forEach { add("Node: ${it.label} (${it.entityType})") }
-        }
-
-        val context = buildString {
-            if (matchedNotes.isNotEmpty()) {
-                appendLine("[Notes Vault]")
-                matchedNotes.forEach { n ->
-                    appendLine("- ${n.title} [${n.departmentCode}]: ${n.body.take(280).replace("\n", " ")}")
-                }
-            }
-            if (matchedNodes.isNotEmpty()) {
-                appendLine("[Knowledge Graph]")
-                matchedNodes.forEach { g ->
-                    appendLine("- ${g.label} (${g.entityType}): ${g.description.take(180)}")
-                }
-            }
-        }.trim()
-        return context to citations
+        val result = SemanticRagEngine.retrieve(query, state.notes, state.graphNodes)
+        return result.contextText to result.citations
     }
 
     // --- Notes Vault ---

@@ -23,16 +23,32 @@ object CommandPaletteHelper {
         onOpenAbac: () -> Unit,
         onOpenZlibInspector: () -> Unit,
         onExportLogsZlib: () -> Unit,
+        onOpenPlaybooks: () -> Unit = {},
+        onSelectVaultSubTab: (VaultSubTab) -> Unit = { omniViewModel?.selectSubTab(it) },
         onRequestSignIn: () -> Unit
     ): List<PaletteAction> = buildList {
         add(PaletteAction("nav_status", "Open Status Overview", "Command Center home", "", "Navigation") { viewModel.selectTab(CommandTab.STATUS) })
         add(PaletteAction("nav_chat", "Launch Unified Chat", "6-provider AI orchestration", "Ctrl+Shift+C", "Navigation") { viewModel.selectTab(CommandTab.CHAT) })
+        add(PaletteAction("nav_mcp", "Open MCP Hub", "Plug-in tools & external servers", "", "Ecosystem") {
+            viewModel.selectTab(CommandTab.VAULT); onSelectVaultSubTab(VaultSubTab.MCP)
+        })
+        add(PaletteAction("nav_dev", "CLI, Web & Remote IDEs", "Codex, Zed, Vercel, SSH & more", "", "Dev Systems") {
+            viewModel.selectTab(CommandTab.VAULT); onSelectVaultSubTab(VaultSubTab.DEV)
+        })
+        add(PaletteAction("nav_io", "Network, USB & Backups", "Connections, drives & scheduled backups", "", "Automation") {
+            viewModel.selectTab(CommandTab.VAULT); onSelectVaultSubTab(VaultSubTab.IO)
+        })
+        add(PaletteAction("act_rescan_io", "Rescan Network & USB", "Refresh active transport, drives & USB devices", "", "Automation") {
+            viewModel.refreshHardwareSnapshot()
+            viewModel.showBanner("Rescanned network services, USB devices, and storage volumes.")
+        })
+        add(PaletteAction("act_playbooks", "Workflow Playbooks", "Multi-step diagnostic & AI automations", "", "Automation", onOpenPlaybooks))
         add(PaletteAction("nav_jobs", "Governance Terminal", "Diagnostics, macros & approvals", "", "Governance") { viewModel.selectTab(CommandTab.JOBS) })
         add(PaletteAction("nav_files", "Workspace & Patcher", "Diff preview & exact replacements", "", "Files") { viewModel.selectTab(CommandTab.FILES) })
         add(PaletteAction("act_compress_logs", "Archive Logs (ZLIB DEFLATE)", "Lossless compressed export", "Ctrl+Shift+E", "Compression", onExportLogsZlib))
         add(PaletteAction("act_inspect_zlib", "Inspect .zlib Archive", "Decompress & view archive", "", "Compression", onOpenZlibInspector))
         add(PaletteAction("act_theme", "Switch Theme Variation", "4 high-contrast dark palettes", "", "UI") { viewModel.openVariationPicker(true) })
-        add(PaletteAction("act_settings", "Server Settings", "Tailscale host & encrypted tokens", "", "Config") { viewModel.openSettingsDialog(true) })
+        add(PaletteAction("act_settings", "Server Settings", "Tailscale profiles & background monitor", "", "Config") { viewModel.openSettingsDialog(true) })
 
         if (omniViewModel != null && omniState != null) {
             add(PaletteAction("nav_notes", "Open Notes Vault", "Cloud-synced notes", "Ctrl+Shift+N", "Vault") {

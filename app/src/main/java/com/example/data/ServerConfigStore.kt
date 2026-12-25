@@ -1,12 +1,21 @@
 package com.example.data
 
 import android.content.Context
+import com.example.model.DefaultPlaybooks
+import com.example.model.DiagnosticBaseline
 import com.example.model.ServerConfig
+import com.example.model.ServerProfile
+import com.example.model.WorkflowPlaybook
+import com.example.model.WorkflowStep
+import com.example.model.WorkflowStepKind
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.UUID
 
 /**
  * Private app-only preference store (allowBackup=false + explicit dataExtractionRules).
  * Encrypts API bearer and local approval tokens with Android Keystore AES-256-GCM
- * and keeps both tokens strictly separated.
+ * and supports named multi-host Tailscale profiles, diagnostic baselines, and workflow playbooks.
  */
 class ServerConfigStore(context: Context) {
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -17,7 +26,6 @@ class ServerConfigStore(context: Context) {
         val bearer = KeystoreCipher.decrypt(rawBearer)
         val approval = KeystoreCipher.decrypt(rawApproval)
 
-        // Transparently upgrade any legacy plaintext token to encrypted storage
         if (rawBearer.isNotEmpty() && !KeystoreCipher.isEncrypted(rawBearer) && bearer.isNotEmpty()) {
             prefs.edit().putString(KEY_AUTH_TOKEN, KeystoreCipher.encrypt(bearer)).apply()
         }
@@ -49,6 +57,160 @@ class ServerConfigStore(context: Context) {
             .apply()
     }
 
+    // --- Named Multi-Host Tailscale Profiles ---
+
+    fun loadProfiles(): List<ServerProfile> {
+        val raw = prefs.getString(KEY_PROFILES, null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val id = o.optString("id").trim()
+                    val label = o.optString("label").trim()
+                    val host = o.optString("host").trim()
+                    if (id.isNotEmpty() && label.isNotEmpty() && host.isNotEmpty()) {
+                        add(
+                            ServerProfile(
+                                id = id,
+                                label = label,
+                                host = host,
+                                port = o.optInt("port", 3000),
+                                authToken = KeystoreCipher.decrypt(o.optString("authTokenEnc", "")),
+                                approvalToken = KeystoreCipher.decrypt(o.optString("approvalTokenEnc", ""))
+                            )
+                        )
+                    }
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun saveProfiles(profiles: List<ServerProfile>) {
+        val arr = JSONArray()
+        profiles.take(15).forEach { p ->
+            arr.put(
+                JSONObject().apply {
+                    put("id", p.id)
+                    put("label", p.label)
+                    put("host", p.host)
+                    put("port", p.port)
+                    put("authTokenEnc", KeystoreCipher.encrypt(p.authToken))
+                    put("approvalTokenEnc", KeystoreCipher.encrypt(p.approvalToken))
+                }
+            )
+        }
+        prefs.edit().putString(KEY_PROFILES, arr.toString()).apply()
+    }
+
+    fun loadActiveProfileId(): String? = prefs.getString(KEY_ACTIVE_PROFILE, null)
+
+    fun saveActiveProfileId(id: String?) {
+        prefs.edit().putString(KEY_ACTIVE_PROFILE, id).apply()
+    }
+
+    // --- Diagnostic Baselines ---
+
+    fun loadBaselines(): Map<String, DiagnosticBaseline> {
+        val raw = prefs.getString(KEY_BASELINES, null) ?: return emptyMap()
+        return runCatching {
+            val obj = JSONObject(raw)
+            buildMap {
+                obj.keys().forEach { key ->
+                    val entry = obj.optJSONObject(key) ?: return@forEach
+                    put(
+                        key,
+                        DiagnosticBaseline(
+                            commandWireName = key,
+                            stdoutSnapshot = entry.optString("stdout", ""),
+                            savedAt = entry.optString("savedAt", "")
+                        )
+                    )
+                }
+            }
+        }.getOrDefault(emptyMap())
+    }
+
+    fun saveBaselines(baselines: Map<String, DiagnosticBaseline>) {
+        val obj = JSONObject()
+        baselines.forEach { (k, v) ->
+            obj.put(
+                k,
+                JSONObject().apply {
+                    put("stdout", v.stdoutSnapshot.take(8_000))
+                    put("savedAt", v.savedAt)
+                }
+            )
+        }
+        prefs.edit().putString(KEY_BASELINES, obj.toString()).apply()
+    }
+
+    // --- Workflow Playbooks ---
+
+    fun loadPlaybooks(): List<WorkflowPlaybook> {
+        val raw = prefs.getString(KEY_PLAYBOOKS, null) ?: return DefaultPlaybooks.builtIns()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val name = o.optString("name").trim()
+                    if (name.isEmpty()) continue
+                    val stepsArr = o.optJSONArray("steps") ?: JSONArray()
+                    val steps = buildList {
+                        for (j in 0 until stepsArr.length()) {
+                            val so = stepsArr.optJSONObject(j) ?: continue
+                            add(
+                                WorkflowStep(
+                                    id = so.optString("id").ifBlank { UUID.randomUUID().toString() },
+                                    kind = WorkflowStepKind.fromWire(so.optString("kind")),
+                                    label = so.optString("label", "Step"),
+                                    parameter = so.optString("parameter", "")
+                                )
+                            )
+                        }
+                    }
+                    if (steps.isNotEmpty()) {
+                        add(
+                            WorkflowPlaybook(
+                                id = o.optString("id").ifBlank { UUID.randomUUID().toString() },
+                                name = name,
+                                description = o.optString("description", ""),
+                                steps = steps
+                            )
+                        )
+                    }
+                }
+            }.ifEmpty { DefaultPlaybooks.builtIns() }
+        }.getOrDefault(DefaultPlaybooks.builtIns())
+    }
+
+    fun savePlaybooks(playbooks: List<WorkflowPlaybook>) {
+        val arr = JSONArray()
+        playbooks.take(25).forEach { pb ->
+            val sa = JSONArray()
+            pb.steps.forEach { s ->
+                sa.put(
+                    JSONObject().apply {
+                        put("id", s.id)
+                        put("kind", s.kind.wireValue)
+                        put("label", s.label)
+                        put("parameter", s.parameter)
+                    }
+                )
+            }
+            arr.put(
+                JSONObject().apply {
+                    put("id", pb.id)
+                    put("name", pb.name)
+                    put("description", pb.description)
+                    put("steps", sa)
+                }
+            )
+        }
+        prefs.edit().putString(KEY_PLAYBOOKS, arr.toString()).apply()
+    }
+
     fun loadVariation(): String? = prefs.getString(KEY_VARIATION, null)
 
     fun saveVariation(variationId: String) {
@@ -61,6 +223,12 @@ class ServerConfigStore(context: Context) {
         prefs.edit().putInt(KEY_POLL_SECONDS, seconds).apply()
     }
 
+    fun isBackgroundMonitorEnabled(): Boolean = prefs.getBoolean(KEY_BG_MONITOR, false)
+
+    fun setBackgroundMonitorEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_BG_MONITOR, enabled).apply()
+    }
+
     companion object {
         private const val PREFS_NAME = "android_automation_ai_studio_cfg"
         private const val KEY_HOST = "host"
@@ -69,5 +237,10 @@ class ServerConfigStore(context: Context) {
         private const val KEY_APPROVAL_TOKEN = "approval_token"
         private const val KEY_VARIATION = "visual_variation"
         private const val KEY_POLL_SECONDS = "poll_interval_seconds"
+        private const val KEY_PROFILES = "server_profiles"
+        private const val KEY_ACTIVE_PROFILE = "active_profile_id"
+        private const val KEY_BASELINES = "diagnostic_baselines"
+        private const val KEY_PLAYBOOKS = "workflow_playbooks"
+        private const val KEY_BG_MONITOR = "background_monitor_enabled"
     }
 }

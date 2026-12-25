@@ -75,6 +75,13 @@ import com.example.ui.components.BadgeTone
 import com.example.ui.components.CommandCardSurface
 import com.example.ui.components.StatusBadgePill
 import com.example.ui.theme.CommandColors
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.material.icons.outlined.Fullscreen
+import com.example.domain.IncidentBundleHelper
+import com.example.model.GraphLayoutMode
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.hypot
@@ -302,10 +309,13 @@ fun KnowledgeGraphSection(
     onSaveNode: (existingId: String?, label: String, entityType: String, description: String, departmentCode: String) -> Unit = { _, _, _, _, _ -> },
     onSaveEdge: (fromNodeId: String, toNodeId: String, relationLabel: String) -> Unit = { _, _, _ -> },
     onDeleteNode: (String) -> Unit,
-    onOpenExtractor: () -> Unit
+    onOpenExtractor: () -> Unit,
+    onNotify: (String) -> Unit = {}
 ) {
     val c = CommandColors
     val textMeasurer = rememberTextMeasurer()
+    @Suppress("DEPRECATION")
+    val clipboard = LocalClipboardManager.current
 
     var zoom by remember { mutableFloatStateOf(1f) }
     var pan by remember { mutableStateOf(Offset.Zero) }
@@ -313,6 +323,8 @@ fun KnowledgeGraphSection(
     var showNodeDialog by remember { mutableStateOf(false) }
     var editingNode by remember { mutableStateOf<GraphNode?>(null) }
     var showEdgeDialog by remember { mutableStateOf(false) }
+    var layoutMode by remember { mutableStateOf(GraphLayoutMode.CIRCLE) }
+    var fullScreen by remember { mutableStateOf(false) }
 
     val typeColor: (String) -> Color = { type ->
         when (type.lowercase()) {
@@ -340,17 +352,69 @@ fun KnowledgeGraphSection(
     val displayed = remember(filteredNodes) { filteredNodes.take(16) }
 
     fun computeNodePositions(size: IntSize, list: List<GraphNode>, curZoom: Float, curPan: Offset): Map<String, Offset> {
-        if (size.width == 0 || size.height == 0) return emptyMap()
+        if (size.width == 0 || size.height == 0 || list.isEmpty()) return emptyMap()
         val center = Offset(size.width / 2f, size.height / 2f) + curPan
         val rx = (size.width * 0.36f).coerceAtLeast(60f) * curZoom
         val ry = (size.height * 0.34f).coerceAtLeast(50f) * curZoom
-        return list.mapIndexed { idx, node ->
-            val angle = (2.0 * PI * idx / list.size.coerceAtLeast(1)) - PI / 2.0
-            node.id to Offset(
-                x = center.x + (rx * cos(angle)).toFloat(),
-                y = center.y + (ry * sin(angle)).toFloat()
-            )
-        }.toMap()
+        return when (layoutMode) {
+            GraphLayoutMode.CIRCLE -> list.mapIndexed { idx, node ->
+                val angle = (2.0 * PI * idx / list.size.coerceAtLeast(1)) - PI / 2.0
+                node.id to Offset(center.x + (rx * cos(angle)).toFloat(), center.y + (ry * sin(angle)).toFloat())
+            }.toMap()
+            GraphLayoutMode.CLUSTERED -> {
+                val grouped = list.groupBy { it.entityType.lowercase() }
+                val keys = grouped.keys.toList()
+                buildMap {
+                    keys.forEachIndexed { gIdx, key ->
+                        val clusterAngle = (2.0 * PI * gIdx / keys.size.coerceAtLeast(1)) - PI / 2.0
+                        val ccx = center.x + (rx * 0.62f * cos(clusterAngle)).toFloat()
+                        val ccy = center.y + (ry * 0.62f * sin(clusterAngle)).toFloat()
+                        val members = grouped.getValue(key)
+                        members.forEachIndexed { mIdx, node ->
+                            val a = 2.0 * PI * mIdx / members.size.coerceAtLeast(1)
+                            val rad = if (members.size == 1) 0f else (34f * curZoom)
+                            put(node.id, Offset(ccx + (rad * cos(a)).toFloat(), ccy + (rad * sin(a)).toFloat()))
+                        }
+                    }
+                }
+            }
+            GraphLayoutMode.FORCE -> {
+                // Lightweight deterministic spring relaxation seeded on a ring
+                val pos = list.mapIndexed { idx, node ->
+                    val angle = (2.0 * PI * idx / list.size.coerceAtLeast(1))
+                    node.id to Offset(center.x + (rx * 0.8f * cos(angle)).toFloat(), center.y + (ry * 0.8f * sin(angle)).toFloat())
+                }.toMap().toMutableMap()
+                val ids = list.map { it.id }
+                repeat(12) {
+                    val forces = ids.associateWith { Offset.Zero }.toMutableMap()
+                    for (i in ids.indices) {
+                        for (j in i + 1 until ids.size) {
+                            val a = pos.getValue(ids[i])
+                            val b = pos.getValue(ids[j])
+                            val delta = a - b
+                            val dist = hypot(delta.x, delta.y).coerceAtLeast(12f)
+                            val push = (2600f / (dist * dist)).coerceAtMost(14f)
+                            val unit = Offset(delta.x / dist, delta.y / dist)
+                            forces[ids[i]] = forces.getValue(ids[i]) + unit * push
+                            forces[ids[j]] = forces.getValue(ids[j]) - unit * push
+                        }
+                    }
+                    edges.forEach { e ->
+                        val a = pos[e.fromNodeId] ?: return@forEach
+                        val b = pos[e.toNodeId] ?: return@forEach
+                        val pull = (b - a) * 0.04f
+                        forces[e.fromNodeId] = forces.getValue(e.fromNodeId) + pull
+                        forces[e.toNodeId] = forces.getValue(e.toNodeId) - pull
+                    }
+                    ids.forEach { id ->
+                        val p = pos.getValue(id)
+                        val gravity = (center - p) * 0.03f
+                        pos[id] = p + forces.getValue(id) + gravity
+                    }
+                }
+                pos
+            }
+        }
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -366,8 +430,13 @@ fun KnowledgeGraphSection(
                         style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
                         color = c.textPrimary
                     )
-                    IconButton(onClick = { zoom = 1f; pan = Offset.Zero }) {
-                        Icon(Icons.Outlined.Refresh, contentDescription = "Reset graph pan and zoom", tint = c.accent)
+                    Row {
+                        IconButton(onClick = { fullScreen = true }) {
+                            Icon(Icons.Outlined.Fullscreen, contentDescription = "Full screen graph", tint = c.accent)
+                        }
+                        IconButton(onClick = { zoom = 1f; pan = Offset.Zero }) {
+                            Icon(Icons.Outlined.Refresh, contentDescription = "Reset graph pan and zoom", tint = c.accent)
+                        }
                     }
                 }
 
@@ -393,6 +462,32 @@ fun KnowledgeGraphSection(
                     }
                     OutlinedButton(onClick = onOpenExtractor, border = BorderStroke(1.dp, c.border)) {
                         Text("Extract")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            clipboard.setText(AnnotatedString(IncidentBundleHelper.exportGraphJson(nodes, edges)))
+                            onNotify("Copied graph JSON.")
+                        },
+                        enabled = nodes.isNotEmpty(),
+                        border = BorderStroke(1.dp, c.border)
+                    ) { Text("JSON") }
+                    OutlinedButton(
+                        onClick = {
+                            clipboard.setText(AnnotatedString(IncidentBundleHelper.exportGraphSvg(nodes, edges)))
+                            onNotify("Copied graph SVG.")
+                        },
+                        enabled = nodes.isNotEmpty(),
+                        border = BorderStroke(1.dp, c.border)
+                    ) { Text("SVG") }
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    GraphLayoutMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = layoutMode == mode,
+                            onClick = { layoutMode = mode },
+                            label = { Text(mode.label) }
+                        )
                     }
                 }
 
@@ -617,6 +712,51 @@ fun KnowledgeGraphSection(
             },
             onDismiss = { showEdgeDialog = false }
         )
+    }
+
+    if (fullScreen && nodes.isNotEmpty()) {
+        Dialog(onDismissRequest = { fullScreen = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+            Column(
+                modifier = Modifier
+                    .background(c.bg)
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Knowledge Graph · ${layoutMode.label}", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold), color = c.textPrimary)
+                    TextButton(onClick = { fullScreen = false }) { Text("Close", color = c.accent) }
+                }
+                Canvas(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(440.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(c.surface)
+                        .border(1.dp, c.border, RoundedCornerShape(12.dp))
+                ) {
+                    val posMap = computeNodePositions(IntSize(size.width.toInt(), size.height.toInt()), displayed, 1f, Offset.Zero)
+                    edges.forEach { edge ->
+                        val from = posMap[edge.fromNodeId]
+                        val to = posMap[edge.toNodeId]
+                        if (from != null && to != null) {
+                            drawLine(color = c.border, start = from, end = to, strokeWidth = 2f)
+                        }
+                    }
+                    displayed.forEach { node ->
+                        val pt = posMap[node.id] ?: return@forEach
+                        val ringColor = typeColor(node.entityType)
+                        drawCircle(color = c.surfaceElevated, radius = 18f, center = pt)
+                        drawCircle(color = ringColor, radius = 18f, center = pt, style = Stroke(width = 3f))
+                        val measured = textMeasurer.measure(node.label.take(18), TextStyle(color = c.textPrimary, fontSize = 11.sp))
+                        drawText(measured, topLeft = Offset(pt.x - measured.size.width / 2f, pt.y + 22f))
+                    }
+                }
+            }
+        }
     }
 }
 

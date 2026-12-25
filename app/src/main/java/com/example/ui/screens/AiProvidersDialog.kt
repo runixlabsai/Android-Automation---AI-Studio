@@ -29,6 +29,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -50,6 +51,7 @@ import androidx.compose.ui.window.Dialog
 import com.example.R
 import com.example.domain.BiometricGate
 import com.example.model.AiProvider
+import com.example.model.ProviderUsageStats
 import com.example.ui.components.BadgeTone
 import com.example.ui.components.StatusBadgePill
 import com.example.ui.theme.CommandColors
@@ -60,11 +62,16 @@ fun AiProvidersDialog(
     activeProvider: AiProvider,
     selectedModels: Map<AiProvider, String>,
     configuredProviders: Map<AiProvider, Boolean>,
+    autoFallbackEnabled: Boolean = true,
+    providerUsage: Map<AiProvider, ProviderUsageStats> = emptyMap(),
+    lastKeyTestStatus: Map<AiProvider, String> = emptyMap(),
     loadApiKey: (AiProvider) -> String,
     onSelectProvider: (AiProvider) -> Unit,
     onSelectModel: (AiProvider, String) -> Unit,
     onSaveApiKey: (AiProvider, String) -> Unit,
     onClearApiKey: (AiProvider) -> Unit,
+    onToggleAutoFallback: (Boolean) -> Unit = {},
+    onTestApiKey: (AiProvider, String, String) -> Unit = { _, _, _ -> },
     onNotify: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -98,6 +105,22 @@ fun AiProvidersDialog(
                     style = MaterialTheme.typography.bodySmall,
                     color = c.textSecondary
                 )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Auto-fallback to next ready provider",
+                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = c.textPrimary
+                    )
+                    Switch(
+                        checked = autoFallbackEnabled,
+                        onCheckedChange = onToggleAutoFallback,
+                        modifier = Modifier.testTag("provider_autofallback_switch")
+                    )
+                }
 
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -156,6 +179,15 @@ fun AiProvidersDialog(
                             text = if (configuredProviders[inspecting] == true) "READY" else "KEY NEEDED",
                             tone = if (configuredProviders[inspecting] == true) BadgeTone.SAFE else BadgeTone.WARN
                         )
+                    }
+                    providerUsage[inspecting]?.let { stats ->
+                        if (stats.calls > 0) {
+                            Text(
+                                text = "Telemetry: ${stats.calls} calls · ${stats.errors} err · avg ${stats.avgLatencyMs}ms · ~${stats.estimatedTokens} tok",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = c.textMuted
+                            )
+                        }
                     }
 
                     Text(
@@ -250,6 +282,31 @@ fun AiProvidersDialog(
                                 ) {
                                     Text("Clear", color = c.risk)
                                 }
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    val chosenModel = selectedModels[inspecting] ?: inspecting.defaultModel
+                                    onTestApiKey(inspecting, chosenModel, keyDraft)
+                                },
+                                enabled = keyDraft.trim().length >= 12,
+                                border = BorderStroke(1.dp, c.accent),
+                                modifier = Modifier.testTag("test_provider_key_button")
+                            ) {
+                                Text("Test Key", color = c.accent)
+                            }
+                            lastKeyTestStatus[inspecting]?.let { status ->
+                                Text(
+                                    text = status,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (status.startsWith("OK")) c.safe else if (status.startsWith("ERR")) c.risk else c.accent,
+                                    modifier = Modifier.padding(start = 8.dp).weight(1f)
+                                )
                             }
                         }
                     } else {

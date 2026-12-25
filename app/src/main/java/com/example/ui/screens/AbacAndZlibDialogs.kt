@@ -40,7 +40,9 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
+import com.example.domain.IncidentBundleHelper
 import com.example.domain.PiiMasker
+import com.example.model.ParsedVaultArchive
 import com.example.model.SecurityClearance
 import com.example.model.ZlibInspectResult
 import com.example.ui.theme.CommandColors
@@ -151,6 +153,7 @@ fun ZlibInspectorDialog(
     result: ZlibInspectResult,
     piiMaskEnabled: Boolean,
     onLoadIntoExtractor: ((String, String) -> Unit)?,
+    onRestoreVaultNotes: ((ParsedVaultArchive) -> Unit)? = null,
     onLoadIntoPatcher: (String) -> Unit,
     onNotify: (String) -> Unit,
     onDismiss: () -> Unit
@@ -235,6 +238,23 @@ fun ZlibInspectorDialog(
                             modifier = Modifier.weight(1f)
                         ) {
                             Text("To Patcher", color = c.accent)
+                        }
+                    }
+                }
+                if (onRestoreVaultNotes != null) {
+                    val parsed = remember(result.textContent) {
+                        IncidentBundleHelper.parseVaultArchiveText(result.textContent)
+                    }
+                    if (parsed.notes.isNotEmpty()) {
+                        Button(
+                            onClick = {
+                                onRestoreVaultNotes(parsed)
+                                onDismiss()
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = c.safe, contentColor = c.bg),
+                            modifier = Modifier.fillMaxWidth().testTag("zlib_restore_vault_button")
+                        ) {
+                            Text("Restore ${parsed.notes.size} Note(s) to Vault", fontWeight = FontWeight.Bold)
                         }
                     }
                 }
