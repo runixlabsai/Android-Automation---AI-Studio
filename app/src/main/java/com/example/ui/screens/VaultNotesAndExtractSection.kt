@@ -43,7 +43,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalClipboardManager
+import com.example.ui.rememberClipboardCopier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -78,8 +78,7 @@ fun VaultNotesSection(
     onNotify: (String) -> Unit
 ) {
     val c = CommandColors
-    @Suppress("DEPRECATION")
-    val clipboard = LocalClipboardManager.current
+    val copyToClipboard = rememberClipboardCopier()
 
     var editingId by remember { mutableStateOf<String?>(null) }
     var title by remember { mutableStateOf("") }
@@ -281,7 +280,7 @@ fun VaultNotesSection(
                                 IconButton(
                                     onClick = {
                                         val out = if (piiMaskEnabled) PiiMasker.mask(note.body).maskedText else note.body
-                                        clipboard.setText(AnnotatedString("${note.title}\n\n$out"))
+                                        copyToClipboard("${note.title}\n\n$out")
                                         onNotify("Copied note to clipboard.")
                                     }
                                 ) {

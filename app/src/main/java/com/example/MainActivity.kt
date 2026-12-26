@@ -23,7 +23,9 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.data.OmniChatRepository
 import com.example.data.configureAppCheck
+import com.example.domain.AppShortcutManager
 import com.example.domain.NfcAutomationHelper
+import com.example.domain.ShortcutLaunchDirective
 import com.example.model.NfcTagEvent
 import com.example.ui.CommandCenterScreen
 import com.example.ui.CommandCenterViewModel
@@ -40,6 +42,8 @@ import com.google.firebase.auth.auth
 class MainActivity : FragmentActivity() {
 
     private val pendingIntentNfcTag = mutableStateOf<NfcTagEvent?>(null)
+    private val pendingShortcutDirective = mutableStateOf<ShortcutLaunchDirective?>(null)
+    private val pendingDeepLinkUri = mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge(
@@ -50,7 +54,8 @@ class MainActivity : FragmentActivity() {
 
         // Configure Firebase App Check with launch intent BEFORE UI, ViewModels, or Firebase calls
         configureAppCheck(this, intent)
-        pendingIntentNfcTag.value = NfcAutomationHelper.fromIntent(intent)
+        AppShortcutManager.publishDefaultShortcuts(this)
+        dispatchIncomingIntent(intent)
 
         setContent {
             val commandViewModel: CommandCenterViewModel = viewModel()
@@ -61,6 +66,22 @@ class MainActivity : FragmentActivity() {
                 intentTag?.let { ev ->
                     commandViewModel.handleNfcTagEvent(ev)
                     pendingIntentNfcTag.value = null
+                }
+            }
+
+            val shortcutDir by pendingShortcutDirective
+            LaunchedEffect(shortcutDir) {
+                shortcutDir?.let { dir ->
+                    commandViewModel.handleShortcutDirective(dir)
+                    pendingShortcutDirective.value = null
+                }
+            }
+
+            val deepLink by pendingDeepLinkUri
+            LaunchedEffect(deepLink) {
+                deepLink?.let { uriStr ->
+                    commandViewModel.handleDeepLinkUri(uriStr)
+                    pendingDeepLinkUri.value = null
                 }
             }
 
@@ -96,8 +117,25 @@ class MainActivity : FragmentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        dispatchIncomingIntent(intent)
+    }
+
+    private fun dispatchIncomingIntent(intent: Intent?) {
         NfcAutomationHelper.fromIntent(intent)?.let { ev ->
             pendingIntentNfcTag.value = ev
+            return
+        }
+        AppShortcutManager.parseLaunchDirective(intent)?.let { dir ->
+            pendingShortcutDirective.value = dir
+            return
+        }
+        if (intent?.action == Intent.ACTION_VIEW) {
+            intent.dataString?.takeIf {
+                it.startsWith("androidautomation://", ignoreCase = true) ||
+                    it.startsWith("server-commander://", ignoreCase = true)
+            }?.let { uriStr ->
+                pendingDeepLinkUri.value = uriStr
+            }
         }
     }
 }

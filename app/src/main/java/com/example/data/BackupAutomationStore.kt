@@ -371,10 +371,11 @@ class BackupAutomationStore(context: Context) {
                 } else {
                     payloadText.toByteArray(Charsets.UTF_8)
                 }
+                val signedBytes = BackupEncryptionHelper.signBackupEnvelope(innerBytes)
                 val bytes = if (useEncryption) {
-                    BackupEncryptionHelper.encryptWithPassphrase(innerBytes, encryptionPassphrase)
+                    BackupEncryptionHelper.encryptWithPassphrase(signedBytes, encryptionPassphrase)
                 } else {
-                    innerBytes
+                    signedBytes
                 }
                 val docUri = DocumentsContract.createDocument(context.contentResolver, parentUri, mime, fileName)
                     ?: error("Could not create backup file in selected folder. Re-grant folder access if moved.")
@@ -386,10 +387,10 @@ class BackupAutomationStore(context: Context) {
                 } else 0
                 val pruneNote = if (prunedCount > 0) " · pruned $prunedCount old" else ""
                 val kindTag = when {
-                    useEncryption && target.compressZlib -> "AES-256-GCM + ZLIB"
-                    useEncryption -> "AES-256-GCM"
-                    target.compressZlib -> "ZLIB"
-                    else -> "JSON"
+                    useEncryption && target.compressZlib -> "Signed AES-256-GCM + ZLIB"
+                    useEncryption -> "Signed AES-256-GCM"
+                    target.compressZlib -> "Signed ZLIB"
+                    else -> "Signed JSON"
                 }
                 BackupRunLog(
                     timestamp = nowLabel,
@@ -466,11 +467,16 @@ class BackupAutomationStore(context: Context) {
             passphrase: String = ""
         ): Result<com.example.model.RestoredBackupSummary> = runCatching {
             require(rawBytes.isNotEmpty()) { "Selected backup file is empty." }
-            val unwrappedBytes = if (BackupEncryptionHelper.isEncryptedEnvelope(rawBytes)) {
+            val decryptedBytes = if (BackupEncryptionHelper.isEncryptedEnvelope(rawBytes)) {
                 val effectivePass = passphrase.ifBlank { BackupAutomationStore(context).loadEncryptionPassphrase() }
                 BackupEncryptionHelper.decryptWithPassphrase(rawBytes, effectivePass).getOrThrow()
             } else {
                 rawBytes
+            }
+            val unwrappedBytes = if (BackupEncryptionHelper.isSignedEnvelope(decryptedBytes)) {
+                BackupEncryptionHelper.verifyAndUnwrapSignedEnvelope(decryptedBytes).getOrThrow()
+            } else {
+                decryptedBytes
             }
             val jsonText = if (unwrappedBytes.size >= 2 && unwrappedBytes[0] == 0x78.toByte()) {
                 CompressionEngine.decompressToText(unwrappedBytes)

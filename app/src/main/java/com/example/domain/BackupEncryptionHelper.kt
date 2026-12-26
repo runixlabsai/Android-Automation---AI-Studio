@@ -15,6 +15,7 @@ import javax.crypto.spec.SecretKeySpec
  */
 object BackupEncryptionHelper {
     const val ENCRYPTED_SCHEMA = "android-automation.encrypted-backup.v1"
+    const val SIGNED_SCHEMA = "android-automation.signed-backup.v1"
     private const val PBKDF2_SHA256 = "PBKDF2WithHmacSHA256"
     private const val PBKDF2_SHA1 = "PBKDF2WithHmacSHA1"
     private const val ITERATIONS = 120_000
@@ -24,6 +25,7 @@ object BackupEncryptionHelper {
     private const val GCM_TAG_BITS = 128
 
     class PassphraseRequiredException(message: String) : IllegalStateException(message)
+    class BackupTamperedException(message: String) : SecurityException(message)
 
     fun isEncryptedEnvelope(rawBytes: ByteArray): Boolean {
         val text = runCatching { rawBytes.toString(Charsets.UTF_8).trimStart() }.getOrNull() ?: return false
@@ -31,6 +33,62 @@ object BackupEncryptionHelper {
         return runCatching {
             JSONObject(text).optString("schema") == ENCRYPTED_SCHEMA
         }.getOrDefault(false)
+    }
+
+    fun isSignedEnvelope(rawBytes: ByteArray): Boolean {
+        val text = runCatching { rawBytes.toString(Charsets.UTF_8).trimStart() }.getOrNull() ?: return false
+        if (!text.startsWith("{")) return false
+        return runCatching {
+            JSONObject(text).optString("schema") == SIGNED_SCHEMA
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Wraps a backup payload (plain JSON or ZLIB bytes) inside a signed JSON envelope containing
+     * its SHA-256 digest and an ECDSA-P256-SHA256 signature from the device Keystore key.
+     */
+    fun signBackupEnvelope(payloadBytes: ByteArray): ByteArray {
+        val digestHex = CryptoSecurityHelper.sha256Hex(Base64.encodeToString(payloadBytes, Base64.NO_WRAP))
+        val sig = CryptoSecurityHelper.signApprovalPayload(digestHex)
+        val envelope = JSONObject().apply {
+            put("schema", SIGNED_SCHEMA)
+            put("algorithm", sig.algorithm)
+            put("keyFingerprint", sig.keyFingerprint)
+            put("signedAtEpochMs", System.currentTimeMillis())
+            put("sha256", digestHex)
+            put("signatureB64", sig.signatureB64)
+            put("payloadB64", Base64.encodeToString(payloadBytes, Base64.NO_WRAP))
+        }
+        return envelope.toString(2).toByteArray(Charsets.UTF_8)
+    }
+
+    /**
+     * Verifies the digest and ECDSA signature of a signed backup envelope and returns the inner bytes.
+     * Rejects tampered payloads or invalid signatures with [BackupTamperedException].
+     */
+    fun verifyAndUnwrapSignedEnvelope(
+        envelopeBytes: ByteArray,
+        spkiEncodedPublicKey: ByteArray? = null
+    ): Result<ByteArray> = runCatching {
+        val root = JSONObject(envelopeBytes.toString(Charsets.UTF_8))
+        if (root.optString("schema") != SIGNED_SCHEMA) {
+            throw BackupTamperedException("Unrecognized signed backup envelope schema.")
+        }
+        val payloadB64 = root.getString("payloadB64")
+        val claimedSha256 = root.getString("sha256")
+        val computedSha256 = CryptoSecurityHelper.sha256Hex(payloadB64)
+        if (!claimedSha256.equals(computedSha256, ignoreCase = true)) {
+            throw BackupTamperedException("Backup integrity check failed: payload digest mismatch.")
+        }
+        val sig = ApprovalSignature(
+            algorithm = root.getString("algorithm"),
+            signatureB64 = root.getString("signatureB64"),
+            keyFingerprint = root.optString("keyFingerprint", "")
+        )
+        if (!CryptoSecurityHelper.verifySignature(computedSha256, sig, spkiEncodedPublicKey)) {
+            throw BackupTamperedException("Backup signature verification failed: archive may be tampered or from an untrusted key.")
+        }
+        Base64.decode(payloadB64, Base64.NO_WRAP)
     }
 
     fun encryptWithPassphrase(plainBytes: ByteArray, passphrase: String): ByteArray {

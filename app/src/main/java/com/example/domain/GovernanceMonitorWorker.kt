@@ -50,9 +50,9 @@ class GovernanceMonitorWorker(
         // Check backup staleness & saved baseline drift on active host
         val backupStore = com.example.data.BackupAutomationStore(applicationContext)
         val enabledTargets = backupStore.loadTargets().filter { it.enabled }
-        val staleBackup = enabledTargets.isNotEmpty() && backupStore.loadHistory().firstOrNull()?.let { latest ->
-            !latest.success
-        } ?: true
+        val staleBackup = enabledTargets.isNotEmpty() && (
+            backupStore.loadHistory().firstOrNull()?.let { latest -> !latest.success } ?: true
+        )
 
         var driftCount = 0
         val baselines = store.loadBaselines()

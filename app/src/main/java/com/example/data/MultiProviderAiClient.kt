@@ -94,7 +94,7 @@ class MultiProviderAiClient {
             Result.failure(t)
         }
 
-    private fun streamOpenAiCompatible(
+    private suspend fun streamOpenAiCompatible(
         provider: AiProvider,
         model: String,
         apiKey: String,
@@ -165,7 +165,7 @@ class MultiProviderAiClient {
         return ProviderChatResult(finalText, modelUsed, citations.toList())
     }
 
-    private fun streamAnthropicClaude(
+    private suspend fun streamAnthropicClaude(
         model: String,
         apiKey: String,
         systemPrompt: String,
@@ -267,7 +267,7 @@ class MultiProviderAiClient {
         }
     }
 
-    private fun executeSseOrJson(
+    private suspend fun executeSseOrJson(
         urlStr: String,
         headers: Map<String, String>,
         body: String,
@@ -341,6 +341,33 @@ class MultiProviderAiClient {
         internal const val MAX_VISION_DIMENSION = 1536
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val aiHttpClient by lazy { HttpClientPool.clientWithTimeouts(15_000L, 60_000L) }
+
+        internal fun parseOpenAiSseFrame(payload: String): Triple<String?, String, List<String>> {
+            val chunk = JSONObject(payload)
+            val model = chunk.optString("model").takeIf { it.isNotBlank() }
+            val cites = buildList {
+                chunk.optJSONArray("citations")?.let { arr ->
+                    for (i in 0 until minOf(arr.length(), 10)) {
+                        arr.optString(i).trim().takeIf { it.isNotEmpty() }?.let { add(it) }
+                    }
+                }
+            }
+            val delta = chunk.optJSONArray("choices")
+                ?.optJSONObject(0)
+                ?.optJSONObject("delta")
+                ?.optString("content", "")
+                .orEmpty()
+            return Triple(model, delta, cites)
+        }
+
+        internal fun parseClaudeSseFrame(payload: String): Pair<String?, String> {
+            val ev = JSONObject(payload)
+            return when (ev.optString("type")) {
+                "message_start" -> ev.optJSONObject("message")?.optString("model")?.takeIf { it.isNotBlank() } to ""
+                "content_block_delta" -> null to ev.optJSONObject("delta")?.optString("text", "").orEmpty()
+                else -> null to ""
+            }
+        }
 
         internal fun scaleBitmapIfNeeded(bitmap: Bitmap, maxDimension: Int = MAX_VISION_DIMENSION): Bitmap {
             val largest = max(bitmap.width, bitmap.height)

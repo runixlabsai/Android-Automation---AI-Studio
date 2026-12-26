@@ -171,7 +171,7 @@ class McpClient {
             put("params", params)
         }.toString()
 
-    private fun sendRequest(
+    private suspend fun sendRequest(
         urlStr: String,
         method: String,
         body: String?,

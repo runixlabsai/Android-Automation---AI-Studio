@@ -13,6 +13,7 @@ import com.example.data.McpRegistryStore
 import com.example.data.ProjectStatusParser
 import com.example.data.ServerCommanderClient
 import com.example.data.ServerConfigStore
+import com.example.data.SignedAuditLogStore
 import com.example.domain.AuditChainStatus
 import com.example.domain.BackupAutomationWorker
 import com.example.domain.BackupEncryptionHelper
@@ -28,7 +29,10 @@ import com.example.domain.NfcAutomationHelper
 import com.example.domain.OnboardingBundleParser
 import com.example.domain.PiiMasker
 import com.example.domain.PredictiveAutomationEngine
+import com.example.domain.PreflightReport
+import com.example.domain.PreflightSelfCheckEngine
 import com.example.domain.ServiceDiscoveryHelper
+import com.example.domain.ShortcutLaunchDirective
 import com.example.domain.TailscaleSecurity
 import com.example.domain.TerminalRingBuffer
 import com.example.domain.TriggerRuleMatcher
@@ -174,7 +178,11 @@ data class CommandCenterUiState(
     val predictiveRecommendations: List<PredictiveRecommendation> = emptyList(),
     val triggerActivityLog: List<String> = emptyList(),
     val pendingAutoPlaybookId: String? = null,
-    val pendingAutoSwarmGoal: String? = null
+    val pendingAutoSwarmGoal: String? = null,
+    // Preflight Self-Check panel state
+    val showPreflightDialog: Boolean = false,
+    val isRunningPreflight: Boolean = false,
+    val preflightReport: PreflightReport? = null
 ) {
     val isLiveConnected: Boolean get() = connectionState is ConnectionState.Connected
 }
@@ -187,6 +195,7 @@ class CommandCenterViewModel(application: Application) : AndroidViewModel(applic
     private val mcpClient = McpClient()
     private val devWorkspaceStore = DevWorkspaceStore(application)
     private val backupStore = BackupAutomationStore(application)
+    private val signedAuditStore = SignedAuditLogStore(application)
     private val client = ServerCommanderClient()
     private val terminalRingBuffer = TerminalRingBuffer()
     private var nextReplacementId = 2
@@ -298,9 +307,19 @@ class CommandCenterViewModel(application: Application) : AndroidViewModel(applic
                     val backupSettings = backupStore.loadSettings()
                     val backupHistory = backupStore.loadHistory()
                     val triggerRules = backupStore.loadTriggerRules()
+                    val persistedAudit = signedAuditStore.loadRecentAuditEntries(50)
+                    val persistedAuditVerification = signedAuditStore.verifyChain()
                 }
             }
             _uiState.update { current ->
+                val mergedAudit = current.auditEntries.ifEmpty { loaded.persistedAudit }
+                val chainStatus = if (current.auditEntries.isEmpty() && loaded.persistedAudit.isNotEmpty()) {
+                    AuditChainStatus(
+                        entryCount = loaded.persistedAuditVerification.recordCount,
+                        headHashShort = loaded.persistedAuditVerification.headHashShort,
+                        verified = loaded.persistedAuditVerification.verified
+                    )
+                } else current.auditChainStatus
                 val merged = current.copy(
                     serverConfig = loaded.serverConfig,
                     localTailscaleIp = current.localTailscaleIp ?: loaded.tailscaleIp,
@@ -318,7 +337,9 @@ class CommandCenterViewModel(application: Application) : AndroidViewModel(applic
                     backupTargets = loaded.backupTargets,
                     backupSettings = loaded.backupSettings,
                     backupHistory = loaded.backupHistory,
-                    triggerRules = loaded.triggerRules
+                    triggerRules = loaded.triggerRules,
+                    auditEntries = mergedAudit,
+                    auditChainStatus = chainStatus
                 )
                 merged.copy(predictiveRecommendations = recomputePredictive(merged))
             }
@@ -586,13 +607,23 @@ class CommandCenterViewModel(application: Application) : AndroidViewModel(applic
             ).firstOrNull()
             val authFailed = firstError is ServerCommanderClient.HttpStatusException &&
                 firstError.statusCode in setOf(401, 403)
+            val resolvedAudit = audit.getOrNull()
+            val persistedVerification = if (!resolvedAudit.isNullOrEmpty()) {
+                withContext(Dispatchers.IO) {
+                    signedAuditStore.syncNewEntries(resolvedAudit)
+                    signedAuditStore.verifyChain()
+                }
+            } else null
             _uiState.update { current ->
-                val resolvedAudit = audit.getOrElse { current.auditEntries }
+                val finalAudit = resolvedAudit ?: current.auditEntries
+                val chainStatus = persistedVerification?.let {
+                    AuditChainStatus(it.recordCount, it.headHashShort, it.verified)
+                } ?: CryptoSecurityHelper.verifyAndSummarizeAuditChain(finalAudit)
                 current.copy(
                     isBusy = false,
                     pendingJobs = pending.getOrElse { current.pendingJobs },
-                    auditEntries = resolvedAudit,
-                    auditChainStatus = CryptoSecurityHelper.verifyAndSummarizeAuditChain(resolvedAudit),
+                    auditEntries = finalAudit,
+                    auditChainStatus = chainStatus,
                     serverLogs = logs.getOrElse { current.serverLogs },
                     connectionState = if (authFailed) {
                         ConnectionState.Error("Authentication rejected (${firstError?.message}). Check bearer token.")
@@ -727,6 +758,19 @@ class CommandCenterViewModel(application: Application) : AndroidViewModel(applic
         val signature = CryptoSecurityHelper.signApprovalPayload("${job.id}|${job.command}|${job.mode}|${System.currentTimeMillis()}")
         if (!state.isLiveConnected) {
             val synthAudit = AuditEntry(formatNow(), "approved_signed", "${job.command.take(40)} [${signature.keyFingerprint}]")
+            viewModelScope.launch(Dispatchers.IO) {
+                signedAuditStore.append(synthAudit)
+                val verification = signedAuditStore.verifyChain()
+                _uiState.update { current ->
+                    current.copy(
+                        auditChainStatus = AuditChainStatus(
+                            entryCount = verification.recordCount,
+                            headHashShort = verification.headHashShort,
+                            verified = verification.verified
+                        )
+                    )
+                }
+            }
             _uiState.update { current ->
                 val updatedAudit = (listOf(synthAudit) + current.auditEntries).take(50)
                 current.copy(
@@ -1926,6 +1970,83 @@ class CommandCenterViewModel(application: Application) : AndroidViewModel(applic
                 bannerFeedback = if (enabled) "NFC Reader Mode armed — tap any NDEF tag or smart card." else "NFC Reader Mode paused."
             )
             updated.copy(predictiveRecommendations = recomputePredictive(updated))
+        }
+    }
+
+    fun openPreflightDialog() {
+        _uiState.update { it.copy(showPreflightDialog = true) }
+        if (!_uiState.value.isRunningPreflight) {
+            runPreflightSelfCheck()
+        }
+    }
+
+    fun dismissPreflightDialog() {
+        _uiState.update { it.copy(showPreflightDialog = false) }
+    }
+
+    fun runPreflightSelfCheck(probeEndpoints: Boolean = true) {
+        val snapshot = _uiState.value
+        _uiState.update { it.copy(isRunningPreflight = true) }
+        viewModelScope.launch {
+            val report = PreflightSelfCheckEngine.runAllChecks(
+                context = getApplication(),
+                serverConfig = snapshot.serverConfig,
+                mcpComponents = snapshot.mcpComponents,
+                hardwareSnapshot = snapshot.hardwareSnapshot,
+                probeEndpoints = probeEndpoints
+            )
+            _uiState.update { it.copy(isRunningPreflight = false, preflightReport = report) }
+        }
+    }
+
+    fun handleShortcutDirective(directive: ShortcutLaunchDirective) {
+        directive.tabWire?.let { wire ->
+            runCatching { CommandTab.valueOf(wire) }.getOrNull()?.let { selectTab(it) }
+        }
+        directive.playbookId?.let { pbId ->
+            _uiState.update { it.copy(pendingAutoPlaybookId = pbId) }
+            showBanner("Shortcut queued playbook '$pbId'.")
+        }
+        if (directive.openPreflight) {
+            openPreflightDialog()
+        }
+    }
+
+    fun handleDeepLinkUri(rawUri: String) {
+        val trimmed = rawUri.trim()
+        when {
+            trimmed.startsWith("server-commander://", ignoreCase = true) -> {
+                OnboardingBundleParser.parse(trimmed)
+                    .onSuccess { bundle ->
+                        val cfg = ServerConfig(
+                            host = bundle.host,
+                            port = bundle.port,
+                            authToken = bundle.authToken,
+                            approvalToken = bundle.approvalToken
+                        )
+                        saveAndConnect(cfg)
+                        showBanner("Connecting to deep-linked host '${bundle.label.ifBlank { bundle.host }}'.")
+                    }
+                    .onFailure { err ->
+                        showBanner("Deep-link onboarding rejected: ${err.message}")
+                    }
+            }
+            trimmed.startsWith("androidautomation://", ignoreCase = true) -> {
+                val parsed = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return
+                when (parsed.host?.lowercase(Locale.US)) {
+                    "playbook" -> {
+                        val pbId = parsed.lastPathSegment?.takeIf { it.isNotBlank() } ?: return
+                        _uiState.update { it.copy(pendingAutoPlaybookId = pbId) }
+                        showBanner("Deep-link queued playbook '$pbId'.")
+                    }
+                    "preflight" -> openPreflightDialog()
+                    "tab" -> {
+                        val tabName = parsed.lastPathSegment?.uppercase(Locale.US) ?: return
+                        runCatching { CommandTab.valueOf(tabName) }.getOrNull()?.let { selectTab(it) }
+                    }
+                    else -> showBanner("Opened deep-link: ${parsed.host.orEmpty()}")
+                }
+            }
         }
     }
 

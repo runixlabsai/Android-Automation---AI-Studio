@@ -23,7 +23,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalClipboardManager
+import com.example.ui.rememberClipboardCopier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -63,8 +63,7 @@ fun ActionsAndDiagnosticsSection(
     modifier: Modifier = Modifier
 ) {
     val c = CommandColors
-    @Suppress("DEPRECATION")
-    val clipboard = LocalClipboardManager.current
+    val copyToClipboard = rememberClipboardCopier()
     val commandPairs = AllowlistedCommand.entries.chunked(2)
 
     Column(
@@ -161,7 +160,7 @@ fun ActionsAndDiagnosticsSection(
                                     }
                                 }
                                 val finalCopy = if (piiMaskEnabled) PiiMasker.mask(text).maskedText else text
-                                clipboard.setText(AnnotatedString(finalCopy))
+                                copyToClipboard(finalCopy)
                             },
                             modifier = Modifier.testTag("copy_diag_output_button")
                         ) {

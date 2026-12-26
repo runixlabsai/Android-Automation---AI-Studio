@@ -77,7 +77,7 @@ import com.example.ui.components.BadgeTone
 import com.example.ui.components.CommandCardSurface
 import com.example.ui.components.StatusBadgePill
 import com.example.ui.theme.CommandColors
-import androidx.compose.ui.platform.LocalClipboardManager
+import com.example.ui.rememberClipboardCopier
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -318,8 +318,7 @@ fun KnowledgeGraphSection(
 ) {
     val c = CommandColors
     val textMeasurer = rememberTextMeasurer()
-    @Suppress("DEPRECATION")
-    val clipboard = LocalClipboardManager.current
+    val copyToClipboard = rememberClipboardCopier()
 
     var zoom by remember { mutableFloatStateOf(1f) }
     var pan by remember { mutableStateOf(Offset.Zero) }
@@ -497,7 +496,7 @@ fun KnowledgeGraphSection(
                     }
                     OutlinedButton(
                         onClick = {
-                            clipboard.setText(AnnotatedString(IncidentBundleHelper.exportGraphJson(nodes, edges)))
+                            copyToClipboard(IncidentBundleHelper.exportGraphJson(nodes, edges))
                             onNotify("Copied graph JSON.")
                         },
                         enabled = nodes.isNotEmpty(),
@@ -505,7 +504,7 @@ fun KnowledgeGraphSection(
                     ) { Text("JSON") }
                     OutlinedButton(
                         onClick = {
-                            clipboard.setText(AnnotatedString(IncidentBundleHelper.exportGraphSvg(nodes, edges)))
+                            copyToClipboard(IncidentBundleHelper.exportGraphSvg(nodes, edges))
                             onNotify("Copied graph SVG.")
                         },
                         enabled = nodes.isNotEmpty(),

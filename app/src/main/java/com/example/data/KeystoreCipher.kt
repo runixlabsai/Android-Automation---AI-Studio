@@ -11,8 +11,8 @@ import javax.crypto.spec.GCMParameterSpec
 
 /**
  * Encrypts sensitive local tokens using Android Keystore AES-256-GCM.
+ * Caches the [SecretKey] handle in memory to avoid repeated Keystore Binder IPC overhead.
  * Stored format: "enc:v1:<base64(iv)>:<base64(ciphertext)>".
- * Never falls back to storing plaintext.
  */
 object KeystoreCipher {
 
@@ -23,7 +23,9 @@ object KeystoreCipher {
     private const val GCM_TAG_BITS = 128
 
     @Volatile
-    private var jvmEphemeralTestKey: SecretKey? = null
+    private var cachedKey: SecretKey? = null
+    @Volatile
+    private var cachedAndroidKeyStorePresent: Boolean? = null
     private val keyLock = Any()
 
     fun isEncrypted(value: String): Boolean = value.startsWith(PREFIX)
@@ -44,9 +46,13 @@ object KeystoreCipher {
         return "$PREFIX$ivB64:$ctB64"
     }
 
-    fun decrypt(stored: String): String {
+    /**
+     * Decrypts a stored secret. When [allowLegacyPlaintext] is false, unprefixed plaintext
+     * values are rejected (returns empty string) to fail closed against tampered storage.
+     */
+    fun decrypt(stored: String, allowLegacyPlaintext: Boolean = true): String {
         if (stored.isEmpty()) return ""
-        if (!isEncrypted(stored)) return stored
+        if (!isEncrypted(stored)) return if (allowLegacyPlaintext) stored else ""
         return runCatching {
             val parts = stored.removePrefix(PREFIX).split(':')
             if (parts.size != 2) return ""
@@ -58,36 +64,56 @@ object KeystoreCipher {
         }.getOrElse { "" }
     }
 
-    private fun hasAndroidKeyStore(): Boolean =
-        runCatching { KeyStore.getInstance(KEYSTORE_PROVIDER) }.isSuccess
+    internal fun clearKeyCacheForTest() = synchronized(keyLock) {
+        cachedKey = null
+        cachedAndroidKeyStorePresent = null
+    }
 
-    private fun getOrCreateKey(forceRecreate: Boolean): SecretKey = synchronized(keyLock) {
-        if (!hasAndroidKeyStore()) {
-            val existingTestKey = if (!forceRecreate) jvmEphemeralTestKey else null
-            if (existingTestKey != null) return@synchronized existingTestKey
-            val generated = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
-            jvmEphemeralTestKey = generated
-            return@synchronized generated
+    private fun hasAndroidKeyStore(): Boolean {
+        cachedAndroidKeyStorePresent?.let { return it }
+        val present = runCatching { KeyStore.getInstance(KEYSTORE_PROVIDER) }.isSuccess
+        cachedAndroidKeyStorePresent = present
+        return present
+    }
+
+    private fun getOrCreateKey(forceRecreate: Boolean): SecretKey {
+        if (!forceRecreate) {
+            cachedKey?.let { return it }
         }
+        return synchronized(keyLock) {
+            if (!forceRecreate) {
+                cachedKey?.let { return@synchronized it }
+            }
+            if (!hasAndroidKeyStore()) {
+                val generated = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+                cachedKey = generated
+                return@synchronized generated
+            }
 
-        val keyStore = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
-        if (forceRecreate && keyStore.containsAlias(KEY_ALIAS)) {
-            runCatching { keyStore.deleteEntry(KEY_ALIAS) }
+            val keyStore = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+            if (forceRecreate && keyStore.containsAlias(KEY_ALIAS)) {
+                runCatching { keyStore.deleteEntry(KEY_ALIAS) }
+            }
+            val existing = if (!forceRecreate) keyStore.getKey(KEY_ALIAS, null) as? SecretKey else null
+            if (existing != null) {
+                cachedKey = existing
+                return@synchronized existing
+            }
+
+            val spec = KeyGenParameterSpec.Builder(
+                KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build()
+
+            val created = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER).apply {
+                init(spec)
+            }.generateKey()
+            cachedKey = created
+            created
         }
-        val existing = if (!forceRecreate) keyStore.getKey(KEY_ALIAS, null) as? SecretKey else null
-        if (existing != null) return@synchronized existing
-
-        val spec = KeyGenParameterSpec.Builder(
-            KEY_ALIAS,
-            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
-        )
-            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-            .setKeySize(256)
-            .build()
-
-        return@synchronized KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER).apply {
-            init(spec)
-        }.generateKey()
     }
 }

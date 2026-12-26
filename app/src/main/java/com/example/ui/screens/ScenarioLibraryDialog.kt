@@ -13,9 +13,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.BookmarkAdd
 import androidx.compose.material.icons.outlined.ContentCopy
@@ -40,9 +41,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalClipboardManager
+import com.example.ui.rememberClipboardCopier
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -76,8 +77,7 @@ fun ScenarioLibraryDialog(
     onDismiss: () -> Unit
 ) {
     val c = CommandColors
-    @Suppress("DEPRECATION")
-    val clipboard = LocalClipboardManager.current
+    val copyToClipboard = rememberClipboardCopier()
 
     val allPlaybooks = remember { ScenarioPlaybooksCatalog.allScenarios() }
     val allScripts = remember { ScenarioCommandScripts.allScripts() }
@@ -88,17 +88,23 @@ fun ScenarioLibraryDialog(
     var query by remember { mutableStateOf("") }
 
     val q = query.trim().lowercase()
-    val filteredPlaybooks = allPlaybooks.filter { entry ->
-        (selectedDomain == null || entry.domain == selectedDomain) &&
-            (selectedPriority == null || entry.priority == selectedPriority) &&
-            (q.isEmpty() || "${entry.playbook.name} ${entry.playbook.description} ${entry.toolset} ${entry.domain.label}".lowercase().contains(q))
+    val filteredPlaybooks = remember(allPlaybooks, selectedDomain, selectedPriority, q) {
+        allPlaybooks.filter { entry ->
+            (selectedDomain == null || entry.domain == selectedDomain) &&
+                (selectedPriority == null || entry.priority == selectedPriority) &&
+                (q.isEmpty() || "${entry.playbook.name} ${entry.playbook.description} ${entry.toolset} ${entry.domain.label}".lowercase().contains(q))
+        }
     }
-    val filteredScripts = allScripts.filter { script ->
-        (selectedDomain == null || script.domain == selectedDomain) &&
-            (selectedPriority == null || script.priority == selectedPriority) &&
-            (q.isEmpty() || "${script.title} ${script.description} ${script.toolset} ${script.command} ${script.domain.label}".lowercase().contains(q))
+    val filteredScripts = remember(allScripts, selectedDomain, selectedPriority, q) {
+        allScripts.filter { script ->
+            (selectedDomain == null || script.domain == selectedDomain) &&
+                (selectedPriority == null || script.priority == selectedPriority) &&
+                (q.isEmpty() || "${script.title} ${script.description} ${script.toolset} ${script.command} ${script.domain.label}".lowercase().contains(q))
+        }
     }
-    val missingPlaybookCount = allPlaybooks.count { it.playbook.id !in installedPlaybookIds }
+    val missingPlaybookCount = remember(allPlaybooks, installedPlaybookIds) {
+        allPlaybooks.count { it.playbook.id !in installedPlaybookIds }
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -111,104 +117,118 @@ fun ScenarioLibraryDialog(
             )
         },
         text = {
-            Column(
+            LazyColumn(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.verticalScroll(rememberScrollState())
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("scenario_library_list")
             ) {
-                Text(
-                    "${allPlaybooks.size} chained playbooks & ${allScripts.size} command scripts across all ${ScenarioDomain.entries.size} operational domains & toolsets.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = c.textSecondary
-                )
-
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
-                        selected = activeTab == ScenarioLibraryTab.PLAYBOOKS,
-                        onClick = { activeTab = ScenarioLibraryTab.PLAYBOOKS },
-                        label = { Text("Playbooks (${filteredPlaybooks.size})") },
-                        modifier = Modifier.testTag("scenario_tab_playbooks")
-                    )
-                    FilterChip(
-                        selected = activeTab == ScenarioLibraryTab.SCRIPTS,
-                        onClick = { activeTab = ScenarioLibraryTab.SCRIPTS },
-                        label = { Text("Scripts (${filteredScripts.size})") },
-                        modifier = Modifier.testTag("scenario_tab_scripts")
+                item(key = "header_summary") {
+                    Text(
+                        "${allPlaybooks.size} chained playbooks & ${allScripts.size} command scripts across all ${ScenarioDomain.entries.size} operational domains & toolsets.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = c.textSecondary
                     )
                 }
 
-                OutlinedTextField(
-                    value = query,
-                    onValueChange = { query = it },
-                    label = { Text("Search scenarios, tools, or commands") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth().testTag("scenario_search_input")
-                )
-
-                Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    FilterChip(
-                        selected = selectedPriority == null,
-                        onClick = { selectedPriority = null },
-                        label = { Text("All Priorities") },
-                        modifier = Modifier.testTag("scenario_prio_all")
-                    )
-                    ScenarioPriority.entries.forEach { prio ->
+                item(key = "header_tabs") {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilterChip(
-                            selected = selectedPriority == prio,
-                            onClick = { selectedPriority = prio },
-                            label = { Text(prio.label) },
-                            modifier = Modifier.testTag("scenario_prio_${prio.wireValue}")
+                            selected = activeTab == ScenarioLibraryTab.PLAYBOOKS,
+                            onClick = { activeTab = ScenarioLibraryTab.PLAYBOOKS },
+                            label = { Text("Playbooks (${filteredPlaybooks.size})") },
+                            modifier = Modifier.testTag("scenario_tab_playbooks")
+                        )
+                        FilterChip(
+                            selected = activeTab == ScenarioLibraryTab.SCRIPTS,
+                            onClick = { activeTab = ScenarioLibraryTab.SCRIPTS },
+                            label = { Text("Scripts (${filteredScripts.size})") },
+                            modifier = Modifier.testTag("scenario_tab_scripts")
                         )
                     }
                 }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    FilterChip(
-                        selected = selectedDomain == null,
-                        onClick = { selectedDomain = null },
-                        label = { Text("All Components") },
-                        modifier = Modifier.testTag("scenario_domain_all")
+                item(key = "header_search") {
+                    OutlinedTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        label = { Text("Search scenarios, tools, or commands") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("scenario_search_input")
                     )
-                    ScenarioDomain.entries.forEach { dom ->
+                }
+
+                item(key = "header_priority_chips") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
                         FilterChip(
-                            selected = selectedDomain == dom,
-                            onClick = { selectedDomain = dom },
-                            label = { Text(dom.label) },
-                            modifier = Modifier.testTag("scenario_domain_${dom.wireValue}")
+                            selected = selectedPriority == null,
+                            onClick = { selectedPriority = null },
+                            label = { Text("All Priorities") },
+                            modifier = Modifier.testTag("scenario_prio_all")
                         )
+                        ScenarioPriority.entries.forEach { prio ->
+                            FilterChip(
+                                selected = selectedPriority == prio,
+                                onClick = { selectedPriority = prio },
+                                label = { Text(prio.label) },
+                                modifier = Modifier.testTag("scenario_prio_${prio.wireValue}")
+                            )
+                        }
+                    }
+                }
+
+                item(key = "header_domain_chips") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        FilterChip(
+                            selected = selectedDomain == null,
+                            onClick = { selectedDomain = null },
+                            label = { Text("All Components") },
+                            modifier = Modifier.testTag("scenario_domain_all")
+                        )
+                        ScenarioDomain.entries.forEach { dom ->
+                            FilterChip(
+                                selected = selectedDomain == dom,
+                                onClick = { selectedDomain = dom },
+                                label = { Text(dom.label) },
+                                modifier = Modifier.testTag("scenario_domain_${dom.wireValue}")
+                            )
+                        }
                     }
                 }
 
                 if (activeTab == ScenarioLibraryTab.PLAYBOOKS) {
-                    if (filteredPlaybooks.isEmpty()) {
-                        Text("No matching scenario playbooks.", style = MaterialTheme.typography.bodySmall, color = c.textMuted)
-                    }
-                    filteredPlaybooks.forEach { entry ->
-                        val pb = entry.playbook
-                        val isInstalled = pb.id in installedPlaybookIds
-                        val prioColor = when (entry.priority) {
-                            ScenarioPriority.CRITICAL -> c.risk
-                            ScenarioPriority.HIGH -> c.warn
-                            ScenarioPriority.ROUTINE -> c.safe
+                        if (filteredPlaybooks.isEmpty()) {
+                            item(key = "empty_playbooks") {
+                                Text("No matching scenario playbooks.", style = MaterialTheme.typography.bodySmall, color = c.textMuted)
+                            }
                         }
-                        Column(
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(c.bg)
-                                .border(1.dp, if (isInstalled) c.safe.copy(alpha = 0.5f) else c.border, RoundedCornerShape(10.dp))
-                                .padding(10.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
+                        items(filteredPlaybooks, key = { it.playbook.id }) { entry ->
+                            val pb = entry.playbook
+                            val isInstalled = pb.id in installedPlaybookIds
+                            val prioColor = when (entry.priority) {
+                                ScenarioPriority.CRITICAL -> c.risk
+                                ScenarioPriority.HIGH -> c.warn
+                                ScenarioPriority.ROUTINE -> c.safe
+                            }
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(c.bg)
+                                    .border(1.dp, if (isInstalled) c.safe.copy(alpha = 0.5f) else c.border, RoundedCornerShape(10.dp))
+                                    .padding(10.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().semantics(mergeDescendants = true) {},
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
                                     pb.name,
@@ -260,30 +280,32 @@ fun ScenarioLibraryDialog(
                             }
                         }
                     }
-                } else {
-                    if (filteredScripts.isEmpty()) {
-                        Text("No matching command scripts.", style = MaterialTheme.typography.bodySmall, color = c.textMuted)
-                    }
-                    filteredScripts.forEach { script ->
-                        val isSaved = script.id in savedMacroIds
-                        val prioColor = when (script.priority) {
-                            ScenarioPriority.CRITICAL -> c.risk
-                            ScenarioPriority.HIGH -> c.warn
-                            ScenarioPriority.ROUTINE -> c.safe
+                    } else {
+                        if (filteredScripts.isEmpty()) {
+                            item(key = "empty_scripts") {
+                                Text("No matching command scripts.", style = MaterialTheme.typography.bodySmall, color = c.textMuted)
+                            }
                         }
-                        Column(
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(c.bg)
-                                .border(1.dp, c.border, RoundedCornerShape(10.dp))
-                                .padding(10.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
+                        items(filteredScripts, key = { it.id }) { script ->
+                            val isSaved = script.id in savedMacroIds
+                            val prioColor = when (script.priority) {
+                                ScenarioPriority.CRITICAL -> c.risk
+                                ScenarioPriority.HIGH -> c.warn
+                                ScenarioPriority.ROUTINE -> c.safe
+                            }
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(c.bg)
+                                    .border(1.dp, c.border, RoundedCornerShape(10.dp))
+                                    .padding(10.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().semantics(mergeDescendants = true) {},
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
                                     script.title,
@@ -323,7 +345,7 @@ fun ScenarioLibraryDialog(
                                 )
                                 IconButton(
                                     onClick = {
-                                        clipboard.setText(AnnotatedString(script.command))
+                                        copyToClipboard(script.command)
                                         onNotify("Copied script '${script.title}'.")
                                     }
                                 ) {

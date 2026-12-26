@@ -48,6 +48,7 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Hub
 import androidx.compose.material.icons.outlined.MonitorHeart
+import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
@@ -55,11 +56,14 @@ import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material.icons.outlined.Unarchive
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -416,33 +420,97 @@ fun CommandCenterScreen(
                             IconButton(onClick = { showCommandPalette = true }, modifier = Modifier.testTag("open_command_palette_button")) {
                                 Icon(Icons.Outlined.Search, contentDescription = stringResource(R.string.cd_command_palette), tint = c.accent, modifier = Modifier.size(22.dp))
                             }
-                            if (omniViewModel != null) {
-                                IconButton(onClick = { showProvidersDialog = true }, modifier = Modifier.testTag("topbar_providers_button")) {
-                                    Icon(Icons.Outlined.Tune, contentDescription = stringResource(R.string.cd_ai_providers), tint = c.textPrimary, modifier = Modifier.size(21.dp))
+                            if (useRail) {
+                                if (omniViewModel != null) {
+                                    IconButton(onClick = { showProvidersDialog = true }, modifier = Modifier.testTag("topbar_providers_button")) {
+                                        Icon(Icons.Outlined.Tune, contentDescription = stringResource(R.string.cd_ai_providers), tint = c.textPrimary, modifier = Modifier.size(21.dp))
+                                    }
                                 }
-                            }
-                            IconButton(onClick = { viewModel.openVariationPicker(true) }, modifier = Modifier.testTag("open_variations_button")) {
-                                Icon(Icons.Outlined.Palette, contentDescription = "Choose theme variation", tint = c.textPrimary, modifier = Modifier.size(21.dp))
-                            }
-                            IconButton(onClick = { viewModel.refreshLocalAndLive() }, modifier = Modifier.testTag("refresh_button")) {
-                                Icon(Icons.Outlined.Refresh, contentDescription = stringResource(R.string.cd_refresh), tint = c.textPrimary, modifier = Modifier.size(21.dp))
-                            }
-                            IconButton(onClick = { viewModel.openSettingsDialog(true) }, modifier = Modifier.testTag("settings_button")) {
-                                Icon(Icons.Outlined.Settings, contentDescription = stringResource(R.string.cd_settings), tint = if (state.isLiveConnected) c.safe else c.textPrimary, modifier = Modifier.size(21.dp))
-                            }
-                            IconButton(
-                                onClick = {
-                                    if (omniViewModel != null) signOutUser(credentialManager, scope)
-                                    else onRequestSignIn()
-                                },
-                                modifier = Modifier.testTag("auth_action_button")
-                            ) {
-                                Icon(
-                                    imageVector = if (omniViewModel != null) Icons.AutoMirrored.Outlined.Logout else Icons.AutoMirrored.Outlined.Login,
-                                    contentDescription = if (omniViewModel != null) "Sign out" else "Sign in with Google",
-                                    tint = if (omniViewModel != null) c.textMuted else c.accent,
-                                    modifier = Modifier.size(20.dp)
-                                )
+                                IconButton(onClick = { viewModel.openPreflightDialog() }, modifier = Modifier.testTag("topbar_preflight_button")) {
+                                    Icon(Icons.Outlined.VerifiedUser, contentDescription = "Preflight Self-Check", tint = c.safe, modifier = Modifier.size(21.dp))
+                                }
+                                IconButton(onClick = { viewModel.openVariationPicker(true) }, modifier = Modifier.testTag("open_variations_button")) {
+                                    Icon(Icons.Outlined.Palette, contentDescription = "Choose theme variation", tint = c.textPrimary, modifier = Modifier.size(21.dp))
+                                }
+                                IconButton(onClick = { viewModel.refreshLocalAndLive() }, modifier = Modifier.testTag("refresh_button")) {
+                                    Icon(Icons.Outlined.Refresh, contentDescription = stringResource(R.string.cd_refresh), tint = c.textPrimary, modifier = Modifier.size(21.dp))
+                                }
+                                IconButton(onClick = { viewModel.openSettingsDialog(true) }, modifier = Modifier.testTag("settings_button")) {
+                                    Icon(Icons.Outlined.Settings, contentDescription = stringResource(R.string.cd_settings), tint = if (state.isLiveConnected) c.safe else c.textPrimary, modifier = Modifier.size(21.dp))
+                                }
+                                IconButton(
+                                    onClick = {
+                                        if (omniViewModel != null) signOutUser(credentialManager, scope)
+                                        else onRequestSignIn()
+                                    },
+                                    modifier = Modifier.testTag("auth_action_button")
+                                ) {
+                                    Icon(
+                                        imageVector = if (omniViewModel != null) Icons.AutoMirrored.Outlined.Logout else Icons.AutoMirrored.Outlined.Login,
+                                        contentDescription = if (omniViewModel != null) "Sign out" else "Sign in with Google",
+                                        tint = if (omniViewModel != null) c.textMuted else c.accent,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            } else {
+                                IconButton(onClick = { viewModel.openSettingsDialog(true) }, modifier = Modifier.testTag("settings_button")) {
+                                    Icon(Icons.Outlined.Settings, contentDescription = stringResource(R.string.cd_settings), tint = if (state.isLiveConnected) c.safe else c.textPrimary, modifier = Modifier.size(21.dp))
+                                }
+                                var showTopOverflow by remember { mutableStateOf(false) }
+                                Box {
+                                    IconButton(
+                                        onClick = { showTopOverflow = true },
+                                        modifier = Modifier.testTag("topbar_overflow_button")
+                                    ) {
+                                        Icon(Icons.Outlined.MoreVert, contentDescription = "More actions", tint = c.textPrimary, modifier = Modifier.size(22.dp))
+                                    }
+                                    DropdownMenu(
+                                        expanded = showTopOverflow,
+                                        onDismissRequest = { showTopOverflow = false }
+                                    ) {
+                                        DropdownMenuItem(
+                                            text = { Text("Preflight Self-Check") },
+                                            leadingIcon = { Icon(Icons.Outlined.VerifiedUser, contentDescription = null, tint = c.safe) },
+                                            onClick = { showTopOverflow = false; viewModel.openPreflightDialog() },
+                                            modifier = Modifier.testTag("overflow_preflight_item")
+                                        )
+                                        if (omniViewModel != null) {
+                                            DropdownMenuItem(
+                                                text = { Text("AI Providers") },
+                                                leadingIcon = { Icon(Icons.Outlined.Tune, contentDescription = null) },
+                                                onClick = { showTopOverflow = false; showProvidersDialog = true },
+                                                modifier = Modifier.testTag("overflow_providers_item")
+                                            )
+                                        }
+                                        DropdownMenuItem(
+                                            text = { Text("Theme Variations") },
+                                            leadingIcon = { Icon(Icons.Outlined.Palette, contentDescription = null) },
+                                            onClick = { showTopOverflow = false; viewModel.openVariationPicker(true) },
+                                            modifier = Modifier.testTag("overflow_variations_item")
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("Refresh Host & Radio") },
+                                            leadingIcon = { Icon(Icons.Outlined.Refresh, contentDescription = null) },
+                                            onClick = { showTopOverflow = false; viewModel.refreshLocalAndLive() },
+                                            modifier = Modifier.testTag("overflow_refresh_item")
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text(if (omniViewModel != null) "Sign out" else "Sign in with Google") },
+                                            leadingIcon = {
+                                                Icon(
+                                                    if (omniViewModel != null) Icons.AutoMirrored.Outlined.Logout else Icons.AutoMirrored.Outlined.Login,
+                                                    contentDescription = null
+                                                )
+                                            },
+                                            onClick = {
+                                                showTopOverflow = false
+                                                if (omniViewModel != null) signOutUser(credentialManager, scope)
+                                                else onRequestSignIn()
+                                            },
+                                            modifier = Modifier.testTag("overflow_auth_item")
+                                        )
+                                    }
+                                }
                             }
                         }
                     )
@@ -1446,6 +1514,15 @@ fun CommandCenterScreen(
             results = state.fleetResults,
             onRunSweep = viewModel::runFleetDiagnosticSweep,
             onDismiss = { showFleetDialog = false }
+        )
+    }
+    if (state.showPreflightDialog) {
+        com.example.ui.screens.PreflightSelfCheckDialog(
+            report = state.preflightReport,
+            isRunning = state.isRunningPreflight,
+            onRunChecks = { viewModel.runPreflightSelfCheck() },
+            onNotify = viewModel::showBanner,
+            onDismiss = viewModel::dismissPreflightDialog
         )
     }
 }

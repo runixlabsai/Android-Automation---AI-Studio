@@ -8,11 +8,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.BackupAutomationStore
@@ -464,19 +467,29 @@ class CommandCenterUiAndEngineTest {
         composeRule.onNodeWithText("Scenario Playbook & Script Library").assertIsDisplayed()
         composeRule.onNodeWithTag("scenario_domain_appsec").performScrollTo().performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("Full AppSec SAST & Secrets PR Gate").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("scenario_library_list")
+            .performScrollToNode(hasText("Full AppSec SAST & Secrets PR Gate"))
+        composeRule.onNodeWithText("Full AppSec SAST & Secrets PR Gate").assertIsDisplayed()
 
         composeRule.onNodeWithTag("scenario_install_all_button").performClick()
         composeRule.waitForIdle()
         assertTrue(installedAll)
 
+        composeRule.onNodeWithTag("scenario_library_list")
+            .performScrollToNode(hasTestTag("scenario_tab_scripts"))
         composeRule.onNodeWithTag("scenario_tab_scripts").performClick()
         composeRule.waitForIdle()
+        composeRule.onNodeWithTag("scenario_library_list")
+            .performScrollToNode(hasTestTag("scenario_domain_all"))
         composeRule.onNodeWithTag("scenario_domain_all").performScrollTo().performClick()
+        composeRule.onNodeWithTag("scenario_library_list")
+            .performScrollToNode(hasTestTag("scenario_prio_p0"))
         composeRule.onNodeWithTag("scenario_prio_p0").performScrollTo().performClick()
         composeRule.waitForIdle()
 
-        composeRule.onNodeWithTag("script_stage_cmd_sec_semgrep_scan").performScrollTo().performClick()
+        composeRule.onNodeWithTag("scenario_library_list")
+            .performScrollToNode(hasTestTag("script_stage_cmd_sec_semgrep_scan"))
+        composeRule.onNodeWithTag("script_stage_cmd_sec_semgrep_scan").performClick()
         composeRule.waitForIdle()
         assertEquals("cmd_sec_semgrep_scan", stagedScript?.id)
     }

@@ -430,7 +430,7 @@ class ServerCommanderClient {
         sessionId = obj.str("sessionId")
     )
 
-    private fun requestJson(
+    private suspend fun requestJson(
         config: ServerConfig,
         method: String,
         path: String,
@@ -448,7 +448,7 @@ class ServerCommanderClient {
         return responseText
     }
 
-    private fun requestRaw(
+    private suspend fun requestRaw(
         config: ServerConfig,
         method: String,
         path: String,

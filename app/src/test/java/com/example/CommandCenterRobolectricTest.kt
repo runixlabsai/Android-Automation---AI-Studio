@@ -911,13 +911,15 @@ class CommandCenterRobolectricTest {
                 .url("http://127.0.0.1:${server.localPort}/health")
                 .get()
                 .build()
-            val body = com.example.data.HttpClientPool.executeWithRetry(
-                client = client,
-                request = request,
-                maxRetries = 2
-            ) { response ->
-                assertEquals(200, response.code)
-                response.body?.string().orEmpty()
+            val body = kotlinx.coroutines.runBlocking {
+                com.example.data.HttpClientPool.executeWithRetry(
+                    client = client,
+                    request = request,
+                    maxRetries = 2
+                ) { response ->
+                    assertEquals(200, response.code)
+                    response.body?.string().orEmpty()
+                }
             }
             assertEquals("""{"ok":true}""", body)
             assertEquals(3, requestCount.get())

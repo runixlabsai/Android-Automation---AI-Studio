@@ -51,7 +51,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalClipboardManager
+import com.example.ui.rememberClipboardCopier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -105,8 +105,7 @@ fun McpHubSection(
     serverProfiles: List<ServerProfile> = emptyList()
 ) {
     val c = CommandColors
-    @Suppress("DEPRECATION")
-    val clipboard = LocalClipboardManager.current
+    val copyToClipboard = rememberClipboardCopier()
 
     var toolQuery by remember { mutableStateOf("") }
     var editingComponent by remember { mutableStateOf<McpComponent?>(null) }
@@ -277,7 +276,7 @@ fun McpHubSection(
                             IconButton(
                                 onClick = {
                                     val safeOut = if (piiMaskEnabled) com.example.domain.PiiMasker.mask(res.outputJson).maskedText else res.outputJson
-                                    clipboard.setText(AnnotatedString(safeOut))
+                                    copyToClipboard(safeOut)
                                     onNotify(if (piiMaskEnabled) "Copied PII-masked MCP response." else "Copied MCP response.")
                                 }
                             ) {
@@ -610,7 +609,7 @@ fun McpHubSection(
             confirmButton = {
                 Button(
                     onClick = {
-                        clipboard.setText(AnnotatedString(exported))
+                        copyToClipboard(exported)
                         onNotify("Copied MCP registry JSON to clipboard.")
                         showExportDialog = null
                     },

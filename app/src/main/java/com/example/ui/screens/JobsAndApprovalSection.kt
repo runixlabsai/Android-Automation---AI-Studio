@@ -37,7 +37,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalClipboardManager
+import com.example.ui.rememberClipboardCopier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -119,8 +119,7 @@ fun JobsAndApprovalSection(
 ) {
     val c = CommandColors
     val context = LocalContext.current
-    @Suppress("DEPRECATION")
-    val clipboard = LocalClipboardManager.current
+    val copyToClipboard = rememberClipboardCopier()
     val biometricApprovalTitle = stringResource(R.string.biometric_approval_title)
     var jobToApprove by remember { mutableStateOf<TerminalJob?>(null) }
     var approvalPhraseInput by remember { mutableStateOf("") }
@@ -413,7 +412,7 @@ fun JobsAndApprovalSection(
                     onClick = {
                         val pem = onGetSigningPublicKeyPem()
                         if (pem.isNotBlank()) {
-                            clipboard.setText(AnnotatedString(pem))
+                            copyToClipboard(pem)
                             onNotify("Copied ECDSA P-256 public key (SPKI PEM) to clipboard.")
                         } else {
                             onNotify("Hardware Keystore ECDSA key unavailable on this environment.")
@@ -694,7 +693,7 @@ fun JobsAndApprovalSection(
                         IconButton(
                             onClick = {
                                 val out = if (piiMaskEnabled) PiiMasker.mask(displayedOutput).maskedText else displayedOutput
-                                clipboard.setText(AnnotatedString(out))
+                                copyToClipboard(out)
                                 onNotify(if (sessionSearchQuery.isNotBlank()) "Copied filtered session output." else "Copied session buffer.")
                             },
                             modifier = Modifier.testTag("copy_session_output_button")

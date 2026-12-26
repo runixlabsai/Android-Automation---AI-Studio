@@ -26,7 +26,7 @@ import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Backup
 import androidx.compose.material.icons.outlined.Bluetooth
-import androidx.compose.material.icons.outlined.BluetoothSearching
+import androidx.compose.material.icons.automirrored.outlined.BluetoothSearching
 import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.DeleteOutline
@@ -323,7 +323,7 @@ fun ConnectionsAndBackupSection(
                         border = BorderStroke(1.dp, c.accent),
                         modifier = Modifier.heightIn(min = 48.dp).testTag("bt_scan_ble_button")
                     ) {
-                        Icon(Icons.Outlined.BluetoothSearching, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Icon(Icons.AutoMirrored.Outlined.BluetoothSearching, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.size(4.dp))
                         Text(if (bt.isScanningBle) "Scanning..." else if (!bt.permissionGranted) "Grant BT" else "Scan BLE", color = c.accent)
                     }

@@ -45,7 +45,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalClipboardManager
+import com.example.ui.rememberClipboardCopier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
@@ -86,8 +86,7 @@ fun ServerSettingsDialog(
     val c = CommandColors
     val context = LocalContext.current
     val tokenTitle = stringResource(R.string.biometric_token_title)
-    @Suppress("DEPRECATION")
-    val clipboard = LocalClipboardManager.current
+    val copyToClipboard = rememberClipboardCopier()
     var host by remember(currentConfig) { mutableStateOf(currentConfig.host.ifBlank { localTailscaleIp ?: "" }) }
     var portText by remember(currentConfig) { mutableStateOf(currentConfig.port.toString()) }
     var authToken by remember(currentConfig) { mutableStateOf(currentConfig.authToken) }
@@ -147,7 +146,7 @@ fun ServerSettingsDialog(
                     )
                     if (host.isNotBlank() && portValid) {
                         IconButton(
-                            onClick = { clipboard.setText(AnnotatedString("http://${host.trim()}:$portInt")) },
+                            onClick = { copyToClipboard("http://${host.trim()}:$portInt") },
                             modifier = Modifier.testTag("copy_server_url_button")
                         ) {
                             Icon(

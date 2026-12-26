@@ -57,7 +57,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalClipboardManager
+import com.example.ui.rememberClipboardCopier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
@@ -163,8 +163,7 @@ fun UnifiedChatSection(
 ) {
     val c = CommandColors
     val context = LocalContext.current
-    @Suppress("DEPRECATION")
-    val clipboard = LocalClipboardManager.current
+    val copyToClipboard = rememberClipboardCopier()
 
     var ttsReady by remember { mutableStateOf(false) }
     val tts = remember(context) {
@@ -772,7 +771,7 @@ fun UnifiedChatSection(
                                 IconButton(
                                     onClick = {
                                         val out = if (piiMaskEnabled) PiiMasker.mask(msg.content).maskedText else msg.content
-                                        clipboard.setText(AnnotatedString(out))
+                                        copyToClipboard(out)
                                         onNotify("Copied message to clipboard.")
                                     }
                                 ) {
