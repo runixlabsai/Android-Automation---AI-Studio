@@ -242,6 +242,56 @@ fun ServerSettingsDialog(
                         Text("Save", color = c.accent)
                     }
                 }
+                var showOnboardingImport by remember { mutableStateOf(false) }
+                var onboardingDraft by remember { mutableStateOf("") }
+                var onboardingError by remember { mutableStateOf<String?>(null) }
+                OutlinedButton(
+                    onClick = { showOnboardingImport = !showOnboardingImport },
+                    border = BorderStroke(1.dp, c.border),
+                    modifier = Modifier.fillMaxWidth().testTag("toggle_onboarding_import_button")
+                ) {
+                    Text(
+                        if (showOnboardingImport) "Hide Onboarding Payload Import" else "Import Onboarding URI / JSON",
+                        color = c.accent
+                    )
+                }
+                if (showOnboardingImport) {
+                    OutlinedTextField(
+                        value = onboardingDraft,
+                        onValueChange = {
+                            onboardingDraft = it
+                            onboardingError = null
+                        },
+                        label = { Text("Paste server-commander:// URI or onboarding JSON") },
+                        minLines = 2,
+                        maxLines = 4,
+                        modifier = Modifier.fillMaxWidth().testTag("onboarding_payload_input")
+                    )
+                    onboardingError?.let { err ->
+                        Text(err, style = MaterialTheme.typography.labelSmall, color = c.risk)
+                    }
+                    Button(
+                        onClick = {
+                            com.example.domain.OnboardingBundleParser.parse(onboardingDraft)
+                                .onSuccess { bundle ->
+                                    host = bundle.host
+                                    portText = bundle.port.toString()
+                                    authToken = bundle.authToken
+                                    if (bundle.approvalToken.isNotBlank()) approvalToken = bundle.approvalToken
+                                    profileLabel = bundle.label
+                                    onSaveProfile(bundle.label, bundle.toServerConfig())
+                                    onboardingDraft = ""
+                                    showOnboardingImport = false
+                                }
+                                .onFailure { err -> onboardingError = err.message ?: "Invalid onboarding bundle" }
+                        },
+                        enabled = onboardingDraft.isNotBlank(),
+                        colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent),
+                        modifier = Modifier.fillMaxWidth().testTag("apply_onboarding_payload_button")
+                    ) {
+                        Text("Parse & Save Host Profile", fontWeight = FontWeight.Bold)
+                    }
+                }
                 OutlinedTextField(
                     value = host,
                     onValueChange = { raw ->

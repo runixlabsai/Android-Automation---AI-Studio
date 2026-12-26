@@ -19,6 +19,8 @@ import java.util.UUID
  */
 class AiProviderKeyStore(context: Context) {
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val usageLock = Any()
+    private val summaryLock = Any()
 
     fun loadActiveProvider(): AiProvider =
         AiProvider.fromId(prefs.getString(KEY_ACTIVE_PROVIDER, AiProvider.GEMINI.id))
@@ -70,23 +72,25 @@ class AiProviderKeyStore(context: Context) {
     // --- Usage Telemetry ---
 
     fun recordUsage(provider: AiProvider, latencyMs: Long, estimatedTokens: Long, isError: Boolean) {
-        val cur = loadUsageStats()[provider] ?: ProviderUsageStats()
-        val updated = cur.copy(
-            calls = cur.calls + 1,
-            errors = cur.errors + if (isError) 1 else 0,
-            totalLatencyMs = cur.totalLatencyMs + latencyMs.coerceAtLeast(0L),
-            estimatedTokens = cur.estimatedTokens + estimatedTokens.coerceAtLeast(0L)
-        )
-        val json = JSONObject().apply {
-            put("calls", updated.calls)
-            put("errors", updated.errors)
-            put("totalLatencyMs", updated.totalLatencyMs)
-            put("estimatedTokens", updated.estimatedTokens)
+        synchronized(usageLock) {
+            val cur = loadUsageStats()[provider] ?: ProviderUsageStats()
+            val updated = cur.copy(
+                calls = cur.calls + 1,
+                errors = cur.errors + if (isError) 1 else 0,
+                totalLatencyMs = cur.totalLatencyMs + latencyMs.coerceAtLeast(0L),
+                estimatedTokens = cur.estimatedTokens + estimatedTokens.coerceAtLeast(0L)
+            )
+            val json = JSONObject().apply {
+                put("calls", updated.calls)
+                put("errors", updated.errors)
+                put("totalLatencyMs", updated.totalLatencyMs)
+                put("estimatedTokens", updated.estimatedTokens)
+            }
+            prefs.edit().putString("usage_${provider.id}", json.toString()).apply()
         }
-        prefs.edit().putString("usage_${provider.id}", json.toString()).apply()
     }
 
-    fun loadUsageStats(): Map<AiProvider, ProviderUsageStats> =
+    fun loadUsageStats(): Map<AiProvider, ProviderUsageStats> = synchronized(usageLock) {
         AiProvider.entries.associateWith { p ->
             val raw = prefs.getString("usage_${p.id}", null)
             if (raw.isNullOrBlank()) ProviderUsageStats()
@@ -100,6 +104,7 @@ class AiProviderKeyStore(context: Context) {
                 )
             }.getOrDefault(ProviderUsageStats())
         }
+    }
 
     // --- Chat Threads ---
 
@@ -136,6 +141,32 @@ class AiProviderKeyStore(context: Context) {
     }
 
     private fun defaultThread() = ChatThread("thread_main", "Main Ops", null, "default")
+
+    fun loadThreadSummaries(): Map<String, String> = synchronized(summaryLock) {
+        val raw = prefs.getString(KEY_THREAD_SUMMARIES, null) ?: return emptyMap()
+        return runCatching {
+            val obj = JSONObject(raw)
+            buildMap {
+                obj.keys().forEach { key ->
+                    val valStr = obj.optString(key, "").trim()
+                    if (key.isNotBlank() && valStr.isNotBlank()) put(key, valStr)
+                }
+            }
+        }.getOrDefault(emptyMap())
+    }
+
+    fun saveThreadSummary(threadId: String, summary: String) {
+        val cleanId = threadId.trim()
+        if (cleanId.isEmpty()) return
+        synchronized(summaryLock) {
+            val current = loadThreadSummaries().toMutableMap()
+            val trimmed = summary.trim()
+            if (trimmed.isEmpty()) current.remove(cleanId) else current[cleanId] = trimmed.take(4000)
+            val obj = JSONObject()
+            current.forEach { (k, v) -> obj.put(k, v) }
+            prefs.edit().putString(KEY_THREAD_SUMMARIES, obj.toString()).apply()
+        }
+    }
 
     // --- Prompt Library ---
 
@@ -204,7 +235,7 @@ class AiProviderKeyStore(context: Context) {
 
     fun saveMacros(macros: List<CommandMacro>) {
         val arr = JSONArray()
-        macros.take(30).forEach { m ->
+        macros.take(80).forEach { m ->
             arr.put(
                 JSONObject().apply {
                     put("id", m.id)
@@ -230,6 +261,7 @@ class AiProviderKeyStore(context: Context) {
         private const val KEY_AUTO_FALLBACK = "auto_fallback_enabled"
         private const val KEY_MACROS = "saved_command_macros"
         private const val KEY_THREADS = "chat_threads"
+        private const val KEY_THREAD_SUMMARIES = "chat_thread_summaries"
         private const val KEY_PROMPTS = "prompt_library"
     }
 }

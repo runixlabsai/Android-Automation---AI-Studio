@@ -49,7 +49,8 @@ data class McpComponent(
     val builtIn: Boolean = false,
     val healthStatus: String = "unknown",
     val lastCheckedAt: String = "",
-    val tools: List<McpToolDescriptor> = emptyList()
+    val tools: List<McpToolDescriptor> = emptyList(),
+    val boundProfileId: String = ""
 )
 
 data class McpInvocationResult(
@@ -61,12 +62,23 @@ data class McpInvocationResult(
     val timestamp: String
 )
 
+data class PendingMcpToolCall(
+    val id: String,
+    val componentId: String,
+    val componentName: String,
+    val toolName: String,
+    val argsJson: String,
+    val isReadOnly: Boolean,
+    val requestedAtPrompt: String
+)
+
 /**
  * Canonical 9 built-in Server Commander MCP tools plus helper for registering any
  * future plug-in component via JSON manifest or UI form.
  */
 object McpBuiltIns {
     const val SERVER_COMMANDER_ID = "builtin_server_commander"
+    const val PROFILE_BIND_ACTIVE = "ACTIVE_PROFILE"
 
     fun createServerCommanderComponent(activeServerUrl: String = ""): McpComponent {
         val url = if (activeServerUrl.isNotBlank()) "${activeServerUrl.trimEnd('/')}/mcp" else ""
@@ -81,6 +93,7 @@ object McpBuiltIns {
             enabled = true,
             builtIn = true,
             healthStatus = if (url.isNotBlank()) "configured" else "unconfigured",
+            boundProfileId = PROFILE_BIND_ACTIVE,
             tools = listOf(
                 McpToolDescriptor("status", "Check Server Commander uptime and runtime health.", """{"type":"object","properties":{}}""", SERVER_COMMANDER_ID, "Server Commander MCP", true),
                 McpToolDescriptor("capabilities", "List enabled network, workspace, and terminal modes.", """{"type":"object","properties":{}}""", SERVER_COMMANDER_ID, "Server Commander MCP", true),

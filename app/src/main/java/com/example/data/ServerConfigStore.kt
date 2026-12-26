@@ -165,7 +165,9 @@ class ServerConfigStore(context: Context) {
                                     id = so.optString("id").ifBlank { UUID.randomUUID().toString() },
                                     kind = WorkflowStepKind.fromWire(so.optString("kind")),
                                     label = so.optString("label", "Step"),
-                                    parameter = so.optString("parameter", "")
+                                    parameter = so.optString("parameter", ""),
+                                    condition = com.example.model.WorkflowCondition.fromWire(so.optString("condition")),
+                                    matchPattern = so.optString("matchPattern", "")
                                 )
                             )
                         }
@@ -187,7 +189,7 @@ class ServerConfigStore(context: Context) {
 
     fun savePlaybooks(playbooks: List<WorkflowPlaybook>) {
         val arr = JSONArray()
-        playbooks.take(25).forEach { pb ->
+        playbooks.take(60).forEach { pb ->
             val sa = JSONArray()
             pb.steps.forEach { s ->
                 sa.put(
@@ -196,6 +198,8 @@ class ServerConfigStore(context: Context) {
                         put("kind", s.kind.wireValue)
                         put("label", s.label)
                         put("parameter", s.parameter)
+                        put("condition", s.condition.wireValue)
+                        put("matchPattern", s.matchPattern)
                     }
                 )
             }

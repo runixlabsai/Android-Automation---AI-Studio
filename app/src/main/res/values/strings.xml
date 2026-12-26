@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">Android Automation - AI Studio</string>
+    <string name="app_name">Android Automation</string>
     <string name="app_subtitle">Command Center · v1.3.0-ai-studio</string>
     <string name="preview_mode_tag">Preview · simulated data only</string>
     <string name="live_mode_tag">Connected · Tailscale server</string>

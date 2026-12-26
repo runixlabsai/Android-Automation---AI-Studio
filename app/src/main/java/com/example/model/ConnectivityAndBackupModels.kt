@@ -55,10 +55,97 @@ data class StorageVolumeEntry(
     val totalBytes: Long
 )
 
+data class BluetoothDeviceEntry(
+    val name: String,
+    val address: String,
+    val bondStateLabel: String,
+    val deviceClassLabel: String,
+    val isConnectedHint: Boolean = false,
+    val rssi: Int? = null,
+    val source: String = "Bonded"
+)
+
+data class BluetoothRadioInfo(
+    val isSupported: Boolean = false,
+    val isEnabled: Boolean = false,
+    val permissionGranted: Boolean = false,
+    val bondedDevices: List<BluetoothDeviceEntry> = emptyList(),
+    val bleDiscoveredDevices: List<BluetoothDeviceEntry> = emptyList(),
+    val isScanningBle: Boolean = false,
+    val scannedAt: String = ""
+)
+
+data class NfcTagEvent(
+    val tagUidHex: String,
+    val techList: List<String>,
+    val ndefRecords: List<String>,
+    val parsedActionSummary: String,
+    val timestamp: String
+)
+
+data class NfcRadioInfo(
+    val isSupported: Boolean = false,
+    val isEnabled: Boolean = false,
+    val readerModeActive: Boolean = false,
+    val lastTag: NfcTagEvent? = null
+)
+
 data class HardwareConnectionSnapshot(
     val network: NetworkServiceInfo = NetworkServiceInfo(),
     val usbDevices: List<UsbDeviceEntry> = emptyList(),
-    val storageVolumes: List<StorageVolumeEntry> = emptyList()
+    val storageVolumes: List<StorageVolumeEntry> = emptyList(),
+    val bluetooth: BluetoothRadioInfo = BluetoothRadioInfo(),
+    val nfc: NfcRadioInfo = NfcRadioInfo()
+)
+
+enum class AutomationTriggerKind(val wireValue: String, val label: String) {
+    USB_ATTACH("usb_attach", "USB Drive / Peripheral Attach"),
+    BLUETOOTH_CONNECT("bt_connect", "Bluetooth Device Connect"),
+    NFC_TAG_TAP("nfc_tap", "NFC Tag Tap"),
+    WIFI_CONNECTED("wifi_up", "Wi-Fi Network Available"),
+    VPN_ACTIVE("vpn_up", "Tailscale / VPN Tunnel Active"),
+    POSTURE_DRIFT("drift", "Host Posture Drift");
+
+    companion object {
+        fun fromWire(value: String?): AutomationTriggerKind =
+            entries.firstOrNull { it.wireValue.equals(value, ignoreCase = true) } ?: USB_ATTACH
+    }
+}
+
+enum class AutomationTriggerAction(val wireValue: String, val label: String) {
+    RUN_PLAYBOOK("playbook", "Execute Playbook"),
+    QUEUE_SCRIPT("script", "Queue Command Script"),
+    RUN_BACKUPS("backup", "Run Enabled Backups"),
+    LAUNCH_SWARM("swarm", "Launch Parallel Swarm"),
+    IMPORT_ONBOARDING("onboarding", "Parse Host Onboarding");
+
+    companion object {
+        fun fromWire(value: String?): AutomationTriggerAction =
+            entries.firstOrNull { it.wireValue.equals(value, ignoreCase = true) } ?: RUN_PLAYBOOK
+    }
+}
+
+data class AutomationTriggerRule(
+    val id: String,
+    val name: String,
+    val triggerKind: AutomationTriggerKind,
+    val matchFilter: String = "",
+    val actionKind: AutomationTriggerAction,
+    val targetIdOrPayload: String,
+    val requireApprovalGate: Boolean = true,
+    val enabled: Boolean = true,
+    val lastFiredAt: String = "",
+    val fireCount: Int = 0
+)
+
+data class PredictiveRecommendation(
+    val id: String,
+    val title: String,
+    val reason: String,
+    val confidencePercent: Int,
+    val triggerSignal: String,
+    val suggestedActionKind: AutomationTriggerAction,
+    val targetIdOrPayload: String
 )
 
 data class BackupTarget(
@@ -89,5 +176,17 @@ data class BackupRunLog(
 data class BackupAutomationSettings(
     val schedule: BackupSchedule = BackupSchedule.MANUAL,
     val wifiOnly: Boolean = true,
-    val autoBackupOnUsbAttach: Boolean = false
+    val autoBackupOnUsbAttach: Boolean = false,
+    val retentionCount: Int = 5,
+    val requiresCharging: Boolean = false,
+    val encryptWithPassphrase: Boolean = false,
+    val hasEncryptionPassphrase: Boolean = false
+)
+
+data class RestoredBackupSummary(
+    val mcpRestored: Int,
+    val devSystemsRestored: Int,
+    val profilesRestored: Int,
+    val vaultMarkdown: String,
+    val createdAt: String
 )

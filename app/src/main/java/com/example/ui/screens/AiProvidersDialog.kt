@@ -115,11 +115,68 @@ fun AiProvidersDialog(
                         style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
                         color = c.textPrimary
                     )
-                    Switch(
-                        checked = autoFallbackEnabled,
-                        onCheckedChange = onToggleAutoFallback,
-                        modifier = Modifier.testTag("provider_autofallback_switch")
-                    )
+                Switch(
+                    checked = autoFallbackEnabled,
+                    onCheckedChange = onToggleAutoFallback,
+                    modifier = Modifier.testTag("provider_autofallback_switch")
+                )
+            }
+
+                val activeStats = AiProvider.entries.mapNotNull { prov ->
+                    val s = providerUsage[prov]
+                    if (s != null && s.calls > 0) prov to s else null
+                }
+                if (activeStats.isNotEmpty()) {
+                    val maxLat = activeStats.maxOf { it.second.avgLatencyMs }.coerceAtLeast(1L)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(c.surfaceInset)
+                            .border(1.dp, c.border, RoundedCornerShape(10.dp))
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "Provider Latency & Call Telemetry",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                            color = c.accent
+                        )
+                        androidx.compose.foundation.Canvas(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(46.dp)
+                                .testTag("provider_telemetry_chart")
+                        ) {
+                            val count = activeStats.size
+                            val slotW = size.width / count.coerceAtLeast(1)
+                            val barW = (slotW * 0.56f).coerceAtLeast(12f)
+                            activeStats.forEachIndexed { idx, (prov, st) ->
+                                val ratio = (st.avgLatencyMs.toFloat() / maxLat.toFloat()).coerceIn(0.12f, 1f)
+                                val h = size.height * ratio
+                                val x = idx * slotW + (slotW - barW) / 2f
+                                val barColor = if (prov == activeProvider) c.accent else if (st.errors > 0) c.warn else c.safe
+                                drawRoundRect(
+                                    color = barColor,
+                                    topLeft = androidx.compose.ui.geometry.Offset(x, size.height - h),
+                                    size = androidx.compose.ui.geometry.Size(barW, h),
+                                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(6f, 6f)
+                                )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            activeStats.forEach { (prov, st) ->
+                                Text(
+                                    text = "${prov.displayName.take(6)} ${st.avgLatencyMs}ms (${st.calls})",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (prov == activeProvider) c.accent else c.textMuted
+                                )
+                            }
+                        }
+                    }
                 }
 
                 FlowRow(

@@ -103,7 +103,7 @@ fun AuthScreen(
             ) {
                 Icon(
                     imageVector = Icons.Outlined.Hub,
-                    contentDescription = "Android Automation - AI Studio",
+                    contentDescription = stringResource(R.string.app_name),
                     tint = c.accent,
                     modifier = Modifier.size(34.dp)
                 )
@@ -114,7 +114,7 @@ fun AuthScreen(
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Text(
-                    text = "Android Automation - AI Studio",
+                    text = stringResource(R.string.app_name),
                     style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
                     color = c.textPrimary
                 )

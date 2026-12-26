@@ -1,6 +1,6 @@
 {
-  "name": "Android Automation - AI Studio",
-  "description": "Android Automation - AI Studio (v1.3.0-ai-studio): Native Kotlin & Jetpack Compose edition of runixlabsai/android-automation featuring the Command Center, project-status snapshot loader, Tailscale server connection, terminal approval workflows, and safe workspace file editing.",
+  "name": "Android Automation",
+  "description": "Android Automation (v1.3.0-ai-studio): Native Kotlin & Jetpack Compose edition of runixlabsai/android-automation featuring the Command Center, project-status snapshot loader, Tailscale server connection, terminal approval workflows, and safe workspace file editing.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

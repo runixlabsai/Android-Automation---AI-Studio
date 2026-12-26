@@ -25,6 +25,7 @@ import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Hub
+import androidx.compose.material.icons.outlined.Radar
 import androidx.compose.material.icons.outlined.RestartAlt
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material3.AlertDialog
@@ -40,6 +41,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -53,6 +55,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.domain.DiscoveredServiceEndpoint
 import com.example.model.DevSystemCategory
 import com.example.model.DevSystemPreset
 import com.example.ui.components.CommandCardSurface
@@ -78,7 +81,11 @@ fun DevWorkspaceSection(
     onResetDefaults: () -> Unit,
     onQueueCliCommand: (command: String) -> Unit,
     onExposeAsMcp: (DevSystemPreset) -> Unit,
-    onNotify: (String) -> Unit
+    onNotify: (String) -> Unit,
+    discoveredServices: List<DiscoveredServiceEndpoint> = emptyList(),
+    isDiscoveringServices: Boolean = false,
+    onDiscoverServices: () -> Unit = {},
+    onImportDiscoveredEndpoint: (DiscoveredServiceEndpoint) -> Unit = {}
 ) {
     val c = CommandColors
     val context = LocalContext.current
@@ -182,6 +189,16 @@ fun DevWorkspaceSection(
                         Text("Add System", fontWeight = FontWeight.Bold)
                     }
                     OutlinedButton(
+                        onClick = onDiscoverServices,
+                        enabled = !isDiscoveringServices,
+                        border = BorderStroke(1.dp, c.safe),
+                        modifier = Modifier.testTag("dev_scan_network_button")
+                    ) {
+                        Icon(Icons.Outlined.Radar, contentDescription = null, modifier = Modifier.size(16.dp), tint = c.safe)
+                        Spacer(modifier = Modifier.size(4.dp))
+                        Text(if (isDiscoveringServices) "Scanning..." else "Scan Tailnet / LAN", color = c.safe)
+                    }
+                    OutlinedButton(
                         onClick = onResetDefaults,
                         border = BorderStroke(1.dp, c.border),
                         modifier = Modifier.testTag("dev_reset_defaults_button")
@@ -194,12 +211,48 @@ fun DevWorkspaceSection(
             }
         }
 
+        if (discoveredServices.isNotEmpty()) {
+            CommandCardSurface(accentColor = c.safe, highlightBorder = true) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Discovered Services (${discoveredServices.size})",
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                        color = c.safe
+                    )
+                    discoveredServices.forEach { ep ->
+                        key("${ep.host}:${ep.port}:${ep.serviceName}") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(c.bg)
+                                .border(1.dp, c.border, RoundedCornerShape(8.dp))
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(ep.serviceName, style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold), color = c.textPrimary)
+                                Text("${ep.kind.label} · ${ep.suggestedUrl} (${ep.source})", style = MaterialTheme.typography.labelSmall, color = c.textMuted)
+                            }
+                            OutlinedButton(onClick = { onImportDiscoveredEndpoint(ep) }, border = BorderStroke(1.dp, c.accent)) {
+                                Text("Add IDE", color = c.accent)
+                            }
+                        }
+                        }
+                    }
+                }
+            }
+        }
+
         filtered.forEach { sys ->
+            key(sys.id) {
             val resolvedCmd = if (sys.commandTemplate.isNotBlank()) {
                 val sub = promptOrHost.trim().ifBlank {
                     when (sys.category) {
                         DevSystemCategory.REMOTE_DESKTOP_IDE -> "user@tailnet-host"
                         DevSystemCategory.DEPLOY_CLOUD -> "status"
+                        DevSystemCategory.SEC_AUDIT -> "."
                         else -> "review repository status"
                     }
                 }
@@ -331,6 +384,7 @@ fun DevWorkspaceSection(
                         }
                     }
                 }
+            }
             }
         }
     }

@@ -173,6 +173,108 @@ object IncidentBundleHelper {
         return ParsedVaultArchive(notes, text)
     }
 
+    /**
+     * Generates a portable STIX 2.1 JSON bundle mapping Knowledge Graph entities and parsed
+     * security/CVE findings into standard STIX 2.1 SDOs (`identity`, `indicator`,
+     * `vulnerability`, `infrastructure`) and `relationship` SROs.
+     */
+    fun exportStixBundleJson(
+        hostLabel: String,
+        nodes: List<GraphNode>,
+        edges: List<GraphEdge>,
+        findings: List<SecurityFinding> = emptyList(),
+        applyPiiMask: Boolean = true
+    ): String {
+        val stamp = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).format(Date())
+        val objects = JSONArray()
+        val bundleId = "bundle--${java.util.UUID.randomUUID()}"
+        val identityId = "identity--${java.util.UUID.nameUUIDFromBytes("android-automation-studio".toByteArray())}"
+
+        objects.put(
+            JSONObject().apply {
+                put("type", "identity")
+                put("spec_version", "2.1")
+                put("id", identityId)
+                put("created", stamp)
+                put("modified", stamp)
+                put("name", "Android Automation - AI Studio (${hostLabel.ifBlank { "Local" }})")
+                put("identity_class", "system")
+            }
+        )
+
+        val nodeIdToStix = mutableMapOf<String, String>()
+        nodes.take(60).forEach { n ->
+            val stixType = when (n.entityType.uppercase()) {
+                "INDICATOR", "IOC", "THREAT" -> "indicator"
+                "VULNERABILITY", "CVE" -> "vulnerability"
+                "TOOL", "SOFTWARE" -> "tool"
+                else -> "infrastructure"
+            }
+            val stixId = "$stixType--${java.util.UUID.nameUUIDFromBytes(n.id.toByteArray())}"
+            nodeIdToStix[n.id] = stixId
+            val cleanDesc = if (applyPiiMask) PiiMasker.mask(n.description).maskedText else n.description
+            objects.put(
+                JSONObject().apply {
+                    put("type", stixType)
+                    put("spec_version", "2.1")
+                    put("id", stixId)
+                    put("created", stamp)
+                    put("modified", stamp)
+                    put("created_by_ref", identityId)
+                    put("name", n.label.take(160))
+                    if (cleanDesc.isNotBlank()) put("description", cleanDesc.take(800))
+                    if (stixType == "indicator") {
+                        put("pattern", "[x-entity:label = '${n.label.replace("'", "")}']")
+                        put("pattern_type", "stix")
+                        put("valid_from", stamp)
+                    }
+                }
+            )
+        }
+
+        edges.take(80).forEach { e ->
+            val src = nodeIdToStix[e.fromNodeId] ?: return@forEach
+            val dst = nodeIdToStix[e.toNodeId] ?: return@forEach
+            val relId = "relationship--${java.util.UUID.nameUUIDFromBytes("${e.fromNodeId}:${e.relationLabel}:${e.toNodeId}".toByteArray())}"
+            objects.put(
+                JSONObject().apply {
+                    put("type", "relationship")
+                    put("spec_version", "2.1")
+                    put("id", relId)
+                    put("created", stamp)
+                    put("modified", stamp)
+                    put("relationship_type", e.relationLabel.lowercase().replace(Regex("[^a-z0-9-]+"), "-").ifBlank { "related-to" })
+                    put("source_ref", src)
+                    put("target_ref", dst)
+                }
+            )
+        }
+
+        findings.take(40).forEach { f ->
+            val sdoId = "vulnerability--${java.util.UUID.nameUUIDFromBytes("${f.sourceTool}:${f.id}".toByteArray())}"
+            val rawDesc = "${f.message} (${f.filePath}${f.startLine?.let { ":$it" } ?: ""})"
+            val safeDesc = if (applyPiiMask) PiiMasker.mask(rawDesc).maskedText else rawDesc
+            objects.put(
+                JSONObject().apply {
+                    put("type", "vulnerability")
+                    put("spec_version", "2.1")
+                    put("id", sdoId)
+                    put("created", stamp)
+                    put("modified", stamp)
+                    put("created_by_ref", identityId)
+                    put("name", "${f.ruleOrCve} [${f.severity.label}]".take(180))
+                    put("description", safeDesc.take(800))
+                }
+            )
+        }
+
+        return JSONObject().apply {
+            put("type", "bundle")
+            put("id", bundleId)
+            put("objects", objects)
+        }.toString(2)
+    }
+
     fun shareTextFile(context: Context, fileName: String, content: String, mimeType: String = "text/markdown"): Result<Unit> = runCatching {
         val dir = File(context.cacheDir, "bundles").apply { mkdirs() }
         val file = File(dir, fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_"))
@@ -184,6 +286,11 @@ object IncidentBundleHelper {
             putExtra(Intent.EXTRA_SUBJECT, fileName)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        context.startActivity(Intent.createChooser(intent, "Share sanitized bundle"))
+        val chooser = Intent.createChooser(intent, "Share sanitized bundle").apply {
+            if (context !is android.app.Activity) {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
+        context.startActivity(chooser)
     }
 }

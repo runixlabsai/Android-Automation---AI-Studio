@@ -35,13 +35,13 @@ fun handleFirestoreError(
     val providerInfoList = currentUser?.providerData?.map { provider ->
         JSONObject().apply {
             put("providerId", provider.providerId)
-            put("email", provider.email)
+            put("email", maskEmailForLog(provider.email))
         }
     } ?: emptyList()
 
     val authInfoJson = JSONObject().apply {
         put("userId", currentUser?.uid)
-        put("email", currentUser?.email)
+        put("email", maskEmailForLog(currentUser?.email))
         put("emailVerified", currentUser?.isEmailVerified)
         put("tenantId", currentUser?.tenantId)
         put("providerInfo", JSONArray(providerInfoList))
@@ -57,4 +57,14 @@ fun handleFirestoreError(
     val jsonString = errorInfoJson.toString()
     Log.e("FirestoreError", "Firestore Error: $jsonString")
     return jsonString
+}
+
+internal fun maskEmailForLog(email: String?): String? {
+    val clean = email?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val at = clean.indexOf('@')
+    if (at <= 0) return "***"
+    val local = clean.substring(0, at)
+    val domain = clean.substring(at + 1)
+    val prefix = local.take(minOf(2, local.length))
+    return "$prefix***@$domain"
 }

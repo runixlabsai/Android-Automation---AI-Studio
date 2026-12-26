@@ -13,35 +13,58 @@ import com.example.data.McpRegistryStore
 import com.example.data.ProjectStatusParser
 import com.example.data.ServerCommanderClient
 import com.example.data.ServerConfigStore
+import com.example.domain.AuditChainStatus
 import com.example.domain.BackupAutomationWorker
+import com.example.domain.BackupEncryptionHelper
 import com.example.domain.CompressionEngine
+import com.example.domain.CryptoSecurityHelper
+import com.example.domain.DiscoveredKind
+import com.example.domain.DiscoveredServiceEndpoint
 import com.example.domain.ExactMatchPatcher
 import com.example.domain.GovernanceMonitorWorker
+import com.example.domain.HardwareConnectionMonitor
 import com.example.domain.NetworkAndUsbDetector
+import com.example.domain.NfcAutomationHelper
+import com.example.domain.OnboardingBundleParser
 import com.example.domain.PiiMasker
+import com.example.domain.PredictiveAutomationEngine
+import com.example.domain.ServiceDiscoveryHelper
 import com.example.domain.TailscaleSecurity
+import com.example.domain.TerminalRingBuffer
+import com.example.domain.TriggerRuleMatcher
 import com.example.model.AllowlistedCommand
 import com.example.model.AuditEntry
+import com.example.model.AutomationTriggerAction
+import com.example.model.AutomationTriggerKind
+import com.example.model.AutomationTriggerRule
 import com.example.model.BackupAutomationSettings
 import com.example.model.BackupRunLog
 import com.example.model.BackupTarget
+import com.example.model.BackupTargetKind
 import com.example.model.CommandCardItem
 import com.example.model.CommandMacro
+import com.example.model.CommandScriptPreset
 import com.example.model.CommandTab
 import com.example.model.ConnectionState
 import com.example.model.DevSystemPreset
 import com.example.model.DiagnosticBaseline
 import com.example.model.DiagnosticOutput
 import com.example.model.DiffLine
+import com.example.model.FleetHostResult
 import com.example.model.HardwareConnectionSnapshot
 import com.example.model.McpAuthType
+import com.example.model.McpBuiltIns
 import com.example.model.McpComponent
 import com.example.model.McpComponentType
 import com.example.model.McpInvocationResult
 import com.example.model.McpToolDescriptor
+import com.example.model.NfcTagEvent
 import com.example.model.PatchResult
+import com.example.model.PredictiveRecommendation
 import com.example.model.ProjectStatusSnapshot
 import com.example.model.ReplacementPair
+import com.example.model.ScenarioCommandScripts
+import com.example.model.ScenarioPlaybooksCatalog
 import com.example.model.ServerConfig
 import com.example.model.ServerLogEntry
 import com.example.model.ServerProfile
@@ -51,8 +74,12 @@ import com.example.model.WorkflowPlaybook
 import com.example.model.ZlibInspectResult
 import com.example.ui.theme.VisualVariation
 import com.example.widget.CommandCenterWidgetProvider
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -100,6 +127,9 @@ data class CommandCenterUiState(
     val sessionInputDraft: String = "",
     val sessionStatus: String = "none",
     val sessionOutputBuffer: String = "",
+    val sessionBufferLineCount: Int = 0,
+    val sessionStreaming: Boolean = false,
+    val sessionStreamTransport: String = "Idle",
     // Files / Patcher
     val workspacePath: String = "notes.txt",
     val workspaceContent: String = "",
@@ -117,6 +147,12 @@ data class CommandCenterUiState(
     val mcpBusy: Boolean = false,
     // CLI / Web / Remote Desktop IDE Hub
     val devSystems: List<DevSystemPreset> = emptyList(),
+    // Service Auto-Discovery (Tailnet / LAN mDNS)
+    val discoveredServices: List<DiscoveredServiceEndpoint> = emptyList(),
+    val isDiscoveringServices: Boolean = false,
+    // Cryptographic audit integrity & approval signing
+    val auditChainStatus: AuditChainStatus = AuditChainStatus(0, "00000000", true),
+    val signingKeyFingerprint: String = "local-device",
     // Multi-host Tailscale profiles, baselines, playbooks, monitor
     val serverProfiles: List<ServerProfile> = emptyList(),
     val activeProfileId: String? = null,
@@ -128,7 +164,17 @@ data class CommandCenterUiState(
     val hardwareSnapshot: HardwareConnectionSnapshot = HardwareConnectionSnapshot(),
     val backupTargets: List<BackupTarget> = emptyList(),
     val backupSettings: BackupAutomationSettings = BackupAutomationSettings(),
-    val backupHistory: List<BackupRunLog> = emptyList()
+    val backupHistory: List<BackupRunLog> = emptyList(),
+    val pendingRestorePassphraseUri: String? = null,
+    // Tailscale Fleet Fan-Out state
+    val fleetResults: List<FleetHostResult> = emptyList(),
+    val isFleetRunning: Boolean = false,
+    // Auto-Detection triggers, NFC directives & Predictive playbooks
+    val triggerRules: List<AutomationTriggerRule> = emptyList(),
+    val predictiveRecommendations: List<PredictiveRecommendation> = emptyList(),
+    val triggerActivityLog: List<String> = emptyList(),
+    val pendingAutoPlaybookId: String? = null,
+    val pendingAutoSwarmGoal: String? = null
 ) {
     val isLiveConnected: Boolean get() = connectionState is ConnectionState.Connected
 }
@@ -142,39 +188,141 @@ class CommandCenterViewModel(application: Application) : AndroidViewModel(applic
     private val devWorkspaceStore = DevWorkspaceStore(application)
     private val backupStore = BackupAutomationStore(application)
     private val client = ServerCommanderClient()
+    private val terminalRingBuffer = TerminalRingBuffer()
     private var nextReplacementId = 2
     private var pollingJob: Job? = null
+    private var sessionStreamJob: Job? = null
+    private var lastAutoUsbBackupAtMs = 0L
+    private val hardwareMonitor = HardwareConnectionMonitor(
+        context = application,
+        onNetworkChanged = {
+            viewModelScope.launch {
+                val hadVpn = _uiState.value.hardwareSnapshot.network.hasVpn
+                val wasWifi = _uiState.value.hardwareSnapshot.network.activeTransports.contains("Wi-Fi")
+                refreshHardwareSnapshotSuspend(silent = true)
+                val net = _uiState.value.hardwareSnapshot.network
+                if (!hadVpn && net.hasVpn) {
+                    evaluateAndFireAutoTriggers(AutomationTriggerKind.VPN_ACTIVE, net.tailscaleIp ?: "vpn")
+                }
+                if (!wasWifi && net.activeTransports.contains("Wi-Fi")) {
+                    evaluateAndFireAutoTriggers(AutomationTriggerKind.WIFI_CONNECTED, net.primaryTransport)
+                }
+            }
+        },
+        onUsbAttached = {
+            viewModelScope.launch {
+                refreshHardwareSnapshotSuspend(silent = true)
+                val usbLabel = _uiState.value.hardwareSnapshot.usbDevices.joinToString(", ") { it.displayLabel }.ifBlank { "usb" }
+                evaluateAndFireAutoTriggers(AutomationTriggerKind.USB_ATTACH, usbLabel)
+                val now = System.currentTimeMillis()
+                val settings = _uiState.value.backupSettings
+                if (settings.autoBackupOnUsbAttach && now - lastAutoUsbBackupAtMs > 10_000L) {
+                    val net = _uiState.value.hardwareSnapshot.network
+                    val networkAllowed = !settings.wifiOnly || !net.isMetered
+                    val usbTargets = _uiState.value.backupTargets.filter { it.enabled && it.kind == BackupTargetKind.USB_EXTERNAL }
+                    if (usbTargets.isNotEmpty() && networkAllowed) {
+                        lastAutoUsbBackupAtMs = now
+                        usbTargets.forEach { target ->
+                            val workId = BackupAutomationWorker.enqueueImmediateBackup(getApplication(), target.id)
+                            if (workId == null) {
+                                runBackupTargetNow(target)
+                            }
+                        }
+                        showBanner("USB drive attached — queued durable backup for ${usbTargets.size} target(s).")
+                    } else if (usbTargets.isNotEmpty() && !networkAllowed) {
+                        showBanner("USB drive attached — auto-backup skipped (Unmetered/Wi-Fi constraint active).")
+                    }
+                }
+            }
+        },
+        onUsbDetached = {
+            refreshHardwareSnapshot(silent = true)
+        },
+        onBluetoothChanged = { deviceLabel, connected ->
+            viewModelScope.launch {
+                refreshHardwareSnapshotSuspend(silent = true)
+                if (connected) {
+                    evaluateAndFireAutoTriggers(AutomationTriggerKind.BLUETOOTH_CONNECT, deviceLabel)
+                }
+            }
+        },
+        onNfcChanged = {
+            refreshHardwareSnapshot(silent = true)
+        }
+    )
 
-    private val _uiState = MutableStateFlow(loadInitialUiState(application))
+    private val _uiState = MutableStateFlow(loadInitialUiState())
     val uiState: StateFlow<CommandCenterUiState> = _uiState.asStateFlow()
 
-    private fun loadInitialUiState(app: Application): CommandCenterUiState {
-        val cfg = configStore.load()
-        return CommandCenterUiState(
+    private fun loadInitialUiState(): CommandCenterUiState {
+        val baseState = CommandCenterUiState(
             previewLoadedAt = formatNow(),
-            serverConfig = cfg,
-            localTailscaleIp = TailscaleSecurity.detectLocalTailscaleIPv4(),
-            visualVariation = VisualVariation.fromId(configStore.loadVariation()),
-            pollIntervalSeconds = configStore.loadPollIntervalSeconds(),
-            macros = providerKeyStore.loadMacros(),
-            mcpComponents = mcpRegistryStore.loadComponents(cfg.baseUrl),
-            devSystems = devWorkspaceStore.loadSystems(),
-            serverProfiles = configStore.loadProfiles(),
-            activeProfileId = configStore.loadActiveProfileId(),
-            baselines = configStore.loadBaselines(),
-            playbooks = configStore.loadPlaybooks(),
-            backgroundMonitorEnabled = configStore.isBackgroundMonitorEnabled(),
-            hardwareSnapshot = NetworkAndUsbDetector.inspectAll(app),
-            backupTargets = backupStore.loadTargets(),
-            backupSettings = backupStore.loadSettings(),
-            backupHistory = backupStore.loadHistory()
+            mcpComponents = listOf(McpBuiltIns.createServerCommanderComponent()),
+            triggerRules = BackupAutomationStore.starterTriggerRules()
         )
+        return baseState.copy(predictiveRecommendations = recomputePredictive(baseState))
     }
 
     init {
-        recordEvent("Preview initialized (Android Automation - AI Studio)")
+        hardwareMonitor.start()
+        recordEvent("Preview initialized (Android Automation)")
+        hydrateStoresAsync()
         loadBundledSnapshot(silent = true)
+        refreshHardwareSnapshot(silent = true)
         pushWidgetSummary()
+    }
+
+    private fun hydrateStoresAsync() {
+        viewModelScope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                val cfg = configStore.load()
+                val profiles = configStore.loadProfiles()
+                val activeProfileId = configStore.loadActiveProfileId()
+                val rawMcp = mcpRegistryStore.loadComponents(cfg.baseUrl)
+                val resolvedMcp = McpRegistryStore.resolveAllEndpoints(rawMcp, cfg.baseUrl, profiles, activeProfileId)
+                object {
+                    val serverConfig = cfg
+                    val tailscaleIp = TailscaleSecurity.detectLocalTailscaleIPv4()
+                    val variation = VisualVariation.fromId(configStore.loadVariation())
+                    val pollInterval = configStore.loadPollIntervalSeconds()
+                    val macros = providerKeyStore.loadMacros()
+                    val mcpComponents = resolvedMcp
+                    val devSystems = devWorkspaceStore.loadSystems()
+                    val signingFingerprint = CryptoSecurityHelper.getPublicKeyFingerprint()
+                    val serverProfiles = profiles
+                    val activeProfile = activeProfileId
+                    val baselines = configStore.loadBaselines()
+                    val playbooks = configStore.loadPlaybooks()
+                    val bgMonitor = configStore.isBackgroundMonitorEnabled()
+                    val backupTargets = backupStore.loadTargets()
+                    val backupSettings = backupStore.loadSettings()
+                    val backupHistory = backupStore.loadHistory()
+                    val triggerRules = backupStore.loadTriggerRules()
+                }
+            }
+            _uiState.update { current ->
+                val merged = current.copy(
+                    serverConfig = loaded.serverConfig,
+                    localTailscaleIp = current.localTailscaleIp ?: loaded.tailscaleIp,
+                    visualVariation = loaded.variation,
+                    pollIntervalSeconds = loaded.pollInterval,
+                    macros = loaded.macros,
+                    mcpComponents = loaded.mcpComponents,
+                    devSystems = loaded.devSystems,
+                    signingKeyFingerprint = loaded.signingFingerprint,
+                    serverProfiles = loaded.serverProfiles,
+                    activeProfileId = loaded.activeProfile,
+                    baselines = loaded.baselines,
+                    playbooks = loaded.playbooks,
+                    backgroundMonitorEnabled = loaded.bgMonitor,
+                    backupTargets = loaded.backupTargets,
+                    backupSettings = loaded.backupSettings,
+                    backupHistory = loaded.backupHistory,
+                    triggerRules = loaded.triggerRules
+                )
+                merged.copy(predictiveRecommendations = recomputePredictive(merged))
+            }
+        }
     }
 
     fun selectTab(tab: CommandTab) {
@@ -218,141 +366,8 @@ class CommandCenterViewModel(application: Application) : AndroidViewModel(applic
         }
     }
 
-    fun cardsForTab(state: CommandCenterUiState): List<CommandCardItem> {
-        val loaded = state.previewLoadedAt
-        val isLive = state.isLiveConnected
-        val tailnetLabel = state.localTailscaleIp ?: "Not detected"
-        val items = when (state.activeTab) {
-            CommandTab.STATUS -> listOf(
-                CommandCardItem(
-                    id = "status_edition",
-                    title = "AI Studio edition",
-                    status = "v1.3.0-ai-studio",
-                    subtitle = "runixlabsai/android-automation",
-                    detail = "Android Automation - AI Studio v1.3.0-ai-studio.\nNative Kotlin & Jetpack Compose rewrite preserving the Command Center, project-status loader, Tailscale security gate, terminal approval workflow, and safe exact-match file patching."
-                ),
-                CommandCardItem(
-                    id = "status_tailscale",
-                    title = "Tailscale interface",
-                    status = if (state.localTailscaleIp != null) "Detected: $tailnetLabel" else "Not detected",
-                    subtitle = "100.64.0.0/10 check · $loaded",
-                    detail = if (state.localTailscaleIp != null) {
-                        "Local device Tailscale IPv4 detected: $tailnetLabel. Ready to bind or connect to your tailnet Server Commander endpoint."
-                    } else {
-                        "No local 100.64.0.0/10 IPv4 interface was detected on this device. Connect Tailscale or use 127.0.0.1 for local-only testing."
-                    }
-                ),
-                CommandCardItem(
-                    id = "status_termux",
-                    title = "Termux",
-                    status = if (isLive) "Connected" else "Not checked",
-                    subtitle = if (isLive) state.serverConfig.baseUrl else "preview loaded $loaded",
-                    detail = if (isLive) {
-                        "Termux Server Commander API reachable at ${state.serverConfig.baseUrl}."
-                    } else {
-                        "Termux — Not checked. Simulated status only. Connect via Server Settings to verify live runtime status."
-                    }
-                ),
-                CommandCardItem(
-                    id = "status_ubuntu",
-                    title = "Ubuntu",
-                    status = "Not checked",
-                    subtitle = "preview loaded $loaded",
-                    detail = "Ubuntu — Not checked. Simulated status only. No runtime check has been performed."
-                ),
-                CommandCardItem(
-                    id = "status_mcp",
-                    title = "MCP server",
-                    status = state.statusSnapshot?.components?.firstOrNull { it.key == "mcp" }?.status ?: "Not checked",
-                    subtitle = if (isLive) "/mcp bearer auth" else "preview loaded $loaded",
-                    detail = "MCP server exposes 9 read-only & request-queuing tools over stdio and /mcp HTTP. No MCP tool can approve terminal commands."
-                ),
-                CommandCardItem(
-                    id = "status_backups",
-                    title = "Local backups",
-                    status = state.statusSnapshot?.components?.firstOrNull { it.key == "backups" }?.status ?: "Not checked",
-                    subtitle = "Phone ZIP & USB 1",
-                    detail = "Local backups — Phone local ZIP and USB 1 destinations planned; cloud backups deferred."
-                )
-            )
-            CommandTab.CHAT -> listOf(
-                CommandCardItem(
-                    id = "chat_engine",
-                    title = "Gemini orchestration",
-                    status = "Firebase AI Logic",
-                    subtitle = "gemini-4-hydrogen + fallback",
-                    detail = "Multi-turn streaming chat with optional Notes Vault & Knowledge Graph RAG context and client-side PII masking."
-                ),
-                CommandCardItem(
-                    id = "chat_workspace",
-                    title = "Google Workspace Hub",
-                    status = "Native intents",
-                    subtitle = "Drive · Calendar · Mail",
-                    detail = "Opens Google Workspace apps directly via zero-permission Android intents with extracted summaries and action items."
-                )
-            )
-            CommandTab.VAULT -> listOf(
-                CommandCardItem(
-                    id = "vault_notes",
-                    title = "Notes Vault & Graph",
-                    status = "Firestore ABAC",
-                    subtitle = "Per-user isolated sync",
-                    detail = "Notes, Agent Studio personas, Batch Extraction records, and Knowledge Graph nodes/edges are strictly isolated under your signed-in account."
-                ),
-                CommandCardItem(
-                    id = "vault_compress",
-                    title = "ZLIB DEFLATE Engine",
-                    status = "Lossless ready",
-                    subtitle = "java.util.zip",
-                    detail = "Compresses exported logs, notes, and extraction bundles with real byte-savings metrics and safe bounded decompression."
-                )
-            )
-            CommandTab.JOBS -> {
-                val pendingCount = if (isLive) state.pendingJobs.size else state.localPreviewJobs.count { it.status == "pending_approval" }
-                listOf(
-                    CommandCardItem(
-                        id = "jobs_running",
-                        title = "Pending approvals",
-                        status = if (isLive) "$pendingCount awaiting local approval" else "Sample: $pendingCount queued",
-                        subtitle = "Hybrid terminal gate",
-                        detail = if (isLive) {
-                            "$pendingCount terminal request(s) awaiting explicit local approval via X-SC-Approval-Token."
-                        } else {
-                            "Offline approval simulator active. Queue a command below to verify safe vs high-risk detection rules."
-                        }
-                    ),
-                    CommandCardItem(
-                        id = "jobs_history",
-                        title = "Job history",
-                        status = if (isLive) "${state.auditEntries.size} audit entries" else "Sample: preview initialized",
-                        subtitle = "terminal-audit.jsonl",
-                        detail = "Append-only JSONL audit records track requested, started, approved, rejected, completed, timed_out, and revoked events."
-                    ),
-                    CommandCardItem(
-                        id = "jobs_activity",
-                        title = "Preview activity",
-                        status = "This app session (${state.sessionEvents.size})",
-                        subtitle = "Tap to inspect recent actions",
-                        detail = state.sessionEvents.joinToString("\n") { "${it.time} — ${it.name}" },
-                        isActivityLog = true
-                    )
-                )
-            }
-            CommandTab.FILES -> listOf(
-                CommandCardItem(
-                    id = "files_termux",
-                    title = "Termux project",
-                    status = if (isLive) "Connected" else "Local picker ready",
-                    subtitle = "Bounded workspace root",
-                    detail = "File access is strictly restricted to the configured workspace directory. Traversal, symlinks escaping root, .git, node_modules, state, and secret-like names are blocked."
-                )
-            )
-        }
-        val query = state.filterQuery.trim().lowercase()
-        return if (query.isEmpty()) items else items.filter {
-            ("${it.title} ${it.status} ${it.subtitle}").lowercase().contains(query)
-        }
-    }
+    fun cardsForTab(state: CommandCenterUiState): List<CommandCardItem> =
+        CommandCenterCardsBuilder.build(state)
 
     fun refreshLocalAndLive() {
         val detected = TailscaleSecurity.detectLocalTailscaleIPv4()
@@ -448,9 +463,17 @@ class CommandCenterViewModel(application: Application) : AndroidViewModel(applic
 
     fun saveAndConnect(config: ServerConfig) {
         configStore.save(config)
-        _uiState.update {
-            it.copy(
+        _uiState.update { cur ->
+            val resolvedMcp = McpRegistryStore.resolveAllEndpoints(
+                cur.mcpComponents,
+                config.baseUrl,
+                cur.serverProfiles,
+                cur.activeProfileId
+            )
+            mcpRegistryStore.saveComponents(resolvedMcp)
+            cur.copy(
                 serverConfig = config,
+                mcpComponents = resolvedMcp,
                 connectionState = ConnectionState.Connecting,
                 bannerFeedback = null
             )
@@ -508,18 +531,23 @@ class CommandCenterViewModel(application: Application) : AndroidViewModel(applic
 
     override fun onCleared() {
         pollingJob?.cancel()
+        sessionStreamJob?.cancel()
+        hardwareMonitor.stop()
         super.onCleared()
     }
 
     fun disconnectServer() {
         pollingJob?.cancel()
+        sessionStreamJob?.cancel()
         _uiState.update {
             it.copy(
                 connectionState = ConnectionState.Preview,
                 pendingJobs = emptyList(),
                 auditEntries = emptyList(),
+                auditChainStatus = AuditChainStatus(0, "00000000", true),
                 serverLogs = emptyList(),
                 sessionStatus = "none",
+                sessionStreaming = false,
                 showSettingsDialog = false,
                 bannerFeedback = "Returned to Preview mode."
             )
@@ -559,10 +587,12 @@ class CommandCenterViewModel(application: Application) : AndroidViewModel(applic
             val authFailed = firstError is ServerCommanderClient.HttpStatusException &&
                 firstError.statusCode in setOf(401, 403)
             _uiState.update { current ->
+                val resolvedAudit = audit.getOrElse { current.auditEntries }
                 current.copy(
                     isBusy = false,
                     pendingJobs = pending.getOrElse { current.pendingJobs },
-                    auditEntries = audit.getOrElse { current.auditEntries },
+                    auditEntries = resolvedAudit,
+                    auditChainStatus = CryptoSecurityHelper.verifyAndSummarizeAuditChain(resolvedAudit),
                     serverLogs = logs.getOrElse { current.serverLogs },
                     connectionState = if (authFailed) {
                         ConnectionState.Error("Authentication rejected (${firstError?.message}). Check bearer token.")
@@ -679,30 +709,78 @@ class CommandCenterViewModel(application: Application) : AndroidViewModel(applic
         }
     }
 
-    fun approveJob(job: TerminalJob) {
+    suspend fun runDiagnosticAndWait(command: AllowlistedCommand): Result<DiagnosticOutput> {
         val state = _uiState.value
         if (!state.isLiveConnected) {
+            return Result.failure(IllegalStateException("Not connected to Tailscale host."))
+        }
+        val result = client.runDiagnostic(state.serverConfig, command, state.lsRelativePath)
+        result.onSuccess { output ->
+            _uiState.update { it.copy(lastDiagnostic = output) }
+            recordEvent("Ran diagnostic: ${command.wireName} (exit ${output.exitCode})")
+        }
+        return result
+    }
+
+    fun approveJob(job: TerminalJob) {
+        val state = _uiState.value
+        val signature = CryptoSecurityHelper.signApprovalPayload("${job.id}|${job.command}|${job.mode}|${System.currentTimeMillis()}")
+        if (!state.isLiveConnected) {
+            val synthAudit = AuditEntry(formatNow(), "approved_signed", "${job.command.take(40)} [${signature.keyFingerprint}]")
             _uiState.update { current ->
+                val updatedAudit = (listOf(synthAudit) + current.auditEntries).take(50)
                 current.copy(
                     localPreviewJobs = current.localPreviewJobs.map {
                         if (it.id == job.id) it.copy(status = "approved_preview") else it
                     },
-                    bannerFeedback = "Preview approval recorded (no command executed)."
+                    auditEntries = updatedAudit,
+                    auditChainStatus = CryptoSecurityHelper.verifyAndSummarizeAuditChain(updatedAudit),
+                    signingKeyFingerprint = signature.keyFingerprint,
+                    bannerFeedback = "Preview approval signed (${signature.algorithm}, key ${signature.keyFingerprint})."
                 )
             }
-            recordEvent("Preview approved ${job.id}")
+            recordEvent("Signed preview approval ${job.id.take(8)} [${signature.keyFingerprint}]")
             return
         }
         _uiState.update { it.copy(isBusy = true, bannerFeedback = null) }
         viewModelScope.launch {
-            val res = client.approveRequest(state.serverConfig, job.id)
+            val res = client.approveRequest(state.serverConfig, job.id, signature)
             res.onSuccess { updated ->
-                _uiState.update { it.copy(isBusy = false, bannerFeedback = "Approved ${updated.id.take(8)}: ${updated.status}") }
-                recordEvent("Approved request ${updated.id.take(8)}")
+                _uiState.update {
+                    it.copy(
+                        isBusy = false,
+                        signingKeyFingerprint = signature.keyFingerprint,
+                        bannerFeedback = "Approved ${updated.id.take(8)} (${updated.status}) · Signed [${signature.keyFingerprint}]"
+                    )
+                }
+                recordEvent("Approved & signed ${updated.id.take(8)} [${signature.keyFingerprint}]")
                 refreshLiveData()
             }.onFailure { err ->
                 _uiState.update { it.copy(isBusy = false, bannerFeedback = "Approval failed: ${err.message}") }
             }
+        }
+    }
+
+    fun getSigningPublicKeyPem(): String =
+        CryptoSecurityHelper.getSigningKeyDescriptor().publicKeyPem
+
+    fun registerDeviceSigningKey() {
+        val state = _uiState.value
+        val descriptor = CryptoSecurityHelper.getSigningKeyDescriptor()
+        _uiState.update { it.copy(signingKeyFingerprint = descriptor.fingerprint) }
+        if (!state.isLiveConnected) {
+            showBanner("ECDSA signing key ready [${descriptor.fingerprint}]. Connect host to register remotely.")
+            return
+        }
+        viewModelScope.launch {
+            client.registerSigningPublicKey(state.serverConfig, descriptor)
+                .onSuccess {
+                    showBanner("Registered ECDSA public key [${descriptor.fingerprint}] on ${state.serverConfig.host}.")
+                    recordEvent("Registered public key [${descriptor.fingerprint}]")
+                }
+                .onFailure { err ->
+                    showBanner("Key registration failed: ${err.message}")
+                }
         }
     }
 
@@ -829,12 +907,15 @@ class CommandCenterViewModel(application: Application) : AndroidViewModel(applic
         _uiState.update { it.copy(isBusy = true) }
         viewModelScope.launch {
             client.readSessionOutput(state.serverConfig, sid).onSuccess { info ->
+                terminalRingBuffer.append(info.output)
+                val snap = terminalRingBuffer.snapshotText()
+                val lines = terminalRingBuffer.lineCount()
                 _uiState.update {
-                    val combined = (it.sessionOutputBuffer + info.output).takeLast(12_000)
                     it.copy(
                         isBusy = false,
                         sessionStatus = info.status,
-                        sessionOutputBuffer = combined
+                        sessionOutputBuffer = snap,
+                        sessionBufferLineCount = lines
                     )
                 }
                 recordEvent("Read session $sid (${info.status})")
@@ -847,8 +928,12 @@ class CommandCenterViewModel(application: Application) : AndroidViewModel(applic
     fun closePersistentSession() {
         val state = _uiState.value
         val sid = state.sessionIdDraft.trim()
-        if (sid.isEmpty() || !state.isLiveConnected) return
-        _uiState.update { it.copy(isBusy = true) }
+        sessionStreamJob?.cancel()
+        if (sid.isEmpty() || !state.isLiveConnected) {
+            _uiState.update { it.copy(sessionStreaming = false) }
+            return
+        }
+        _uiState.update { it.copy(isBusy = true, sessionStreaming = false) }
         viewModelScope.launch {
             client.closeSession(state.serverConfig, sid).onSuccess { closed ->
                 _uiState.update {
@@ -863,6 +948,78 @@ class CommandCenterViewModel(application: Application) : AndroidViewModel(applic
                 _uiState.update { it.copy(isBusy = false, bannerFeedback = "Close session failed: ${err.message}") }
             }
         }
+    }
+
+    fun toggleSessionStreaming(enabled: Boolean) {
+        sessionStreamJob?.cancel()
+        val state = _uiState.value
+        if (!enabled) {
+            _uiState.update { it.copy(sessionStreaming = false, sessionStreamTransport = "Idle") }
+            return
+        }
+        val sid = state.sessionIdDraft.trim()
+        if (sid.isEmpty() || !state.isLiveConnected) {
+            _uiState.update {
+                it.copy(
+                    sessionStreaming = false,
+                    sessionStreamTransport = "Idle",
+                    bannerFeedback = "Connect to server and enter a Session ID before enabling live stream."
+                )
+            }
+            return
+        }
+        _uiState.update { it.copy(sessionStreaming = true, sessionStreamTransport = "WebSocket") }
+        sessionStreamJob = viewModelScope.launch {
+            var usePollingFallback = false
+            runCatching {
+                client.streamSessionWebSocket(_uiState.value.serverConfig, sid) { chunk, status ->
+                    if (chunk.isNotEmpty() || status != null) {
+                        if (chunk.isNotEmpty()) terminalRingBuffer.append(chunk)
+                        val snap = terminalRingBuffer.snapshotText()
+                        val lines = terminalRingBuffer.lineCount()
+                        _uiState.update {
+                            it.copy(
+                                sessionStatus = status ?: it.sessionStatus,
+                                sessionOutputBuffer = snap,
+                                sessionBufferLineCount = lines
+                            )
+                        }
+                    }
+                }
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                usePollingFallback = true
+            }
+
+            if (usePollingFallback && isActive && _uiState.value.sessionStreaming) {
+                _uiState.update { it.copy(sessionStreamTransport = "REST 1.2s") }
+                while (isActive && _uiState.value.sessionStreaming && _uiState.value.isLiveConnected) {
+                    val activeSid = _uiState.value.sessionIdDraft.trim()
+                    if (activeSid.isEmpty()) break
+                    client.readSessionOutput(_uiState.value.serverConfig, activeSid).onSuccess { info ->
+                        if (info.output.isNotEmpty() || info.status != _uiState.value.sessionStatus) {
+                            if (info.output.isNotEmpty()) terminalRingBuffer.append(info.output)
+                            val snap = terminalRingBuffer.snapshotText()
+                            val lines = terminalRingBuffer.lineCount()
+                            _uiState.update {
+                                it.copy(
+                                    sessionStatus = info.status,
+                                    sessionOutputBuffer = snap,
+                                    sessionBufferLineCount = lines
+                                )
+                            }
+                        }
+                    }
+                    delay(1200L)
+                }
+            }
+            _uiState.update { it.copy(sessionStreaming = false, sessionStreamTransport = "Idle") }
+        }
+    }
+
+    fun clearSessionBuffer() {
+        terminalRingBuffer.clear()
+        _uiState.update { it.copy(sessionOutputBuffer = "", sessionBufferLineCount = 0) }
     }
 
     // Files / Exact-Match Patcher
@@ -1127,10 +1284,10 @@ class CommandCenterViewModel(application: Application) : AndroidViewModel(applic
     // --- Saved Command Macros ---
 
     fun addMacro(label: String, command: String, mode: String) {
-        val cleanLabel = label.trim().take(32)
+        val cleanLabel = label.trim().take(36)
         val cleanCmd = command.trim().take(TailscaleSecurity.MAX_COMMAND_LENGTH)
         if (cleanLabel.isEmpty() || cleanCmd.isEmpty()) return
-        val updated = (_uiState.value.macros + CommandMacro(UUID.randomUUID().toString(), cleanLabel, cleanCmd, mode)).take(30)
+        val updated = (_uiState.value.macros + CommandMacro(UUID.randomUUID().toString(), cleanLabel, cleanCmd, mode)).take(80)
         providerKeyStore.saveMacros(updated)
         _uiState.update { it.copy(macros = updated, bannerFeedback = "Saved macro '$cleanLabel'.") }
         recordEvent("Saved macro: $cleanLabel")
@@ -1150,6 +1307,30 @@ class CommandCenterViewModel(application: Application) : AndroidViewModel(applic
                 bannerFeedback = "Loaded macro '${macro.label}' into Governance Terminal."
             )
         }
+    }
+
+    fun loadCommandScriptToTerminal(script: CommandScriptPreset) {
+        _uiState.update {
+            it.copy(
+                activeTab = CommandTab.JOBS,
+                commandDraft = script.command.take(TailscaleSecurity.MAX_COMMAND_LENGTH),
+                commandMode = script.mode,
+                bannerFeedback = "Loaded '${script.title}' into Governance Terminal."
+            )
+        }
+        recordEvent("Staged script: ${script.title}")
+    }
+
+    fun saveCommandScriptAsMacro(script: CommandScriptPreset) {
+        val existing = _uiState.value.macros
+        if (existing.any { it.id == script.id || it.command == script.command }) {
+            showBanner("Script '${script.title}' is already saved in Macros.")
+            return
+        }
+        val updated = (existing + CommandMacro(script.id, script.title.take(36), script.command, script.mode)).take(80)
+        providerKeyStore.saveMacros(updated)
+        _uiState.update { it.copy(macros = updated, bannerFeedback = "Saved '${script.title}' to Command Macros.") }
+        recordEvent("Saved script macro: ${script.title}")
     }
 
     // --- AI-to-Action Bridge ---
@@ -1212,15 +1393,22 @@ class CommandCenterViewModel(application: Application) : AndroidViewModel(applic
         if (authSecret != null) {
             mcpRegistryStore.saveAuthSecret(component.id, authSecret)
         }
-        val current = _uiState.value.mcpComponents
-        val updated = if (current.any { it.id == component.id }) {
-            current.map { if (it.id == component.id) component else it }
+        val state = _uiState.value
+        val resolved = McpRegistryStore.resolveComponentEndpoint(
+            component,
+            state.serverConfig.baseUrl,
+            state.serverProfiles,
+            state.activeProfileId
+        )
+        val current = state.mcpComponents
+        val updated = if (current.any { it.id == resolved.id }) {
+            current.map { if (it.id == resolved.id) resolved else it }
         } else {
-            current + component
+            current + resolved
         }
         mcpRegistryStore.saveComponents(updated)
-        _uiState.update { it.copy(mcpComponents = updated, bannerFeedback = "Saved MCP component '${component.name}'.") }
-        recordEvent("Saved MCP component: ${component.name}")
+        _uiState.update { it.copy(mcpComponents = updated, bannerFeedback = "Saved MCP component '${resolved.name}'.") }
+        recordEvent("Saved MCP component: ${resolved.name}")
     }
 
     fun deleteMcpComponent(componentId: String) {
@@ -1271,19 +1459,28 @@ class CommandCenterViewModel(application: Application) : AndroidViewModel(applic
         }
     }
 
+    suspend fun invokeMcpToolSuspend(
+        component: McpComponent,
+        tool: McpToolDescriptor,
+        argsJson: String
+    ): McpInvocationResult {
+        val secret = mcpRegistryStore.loadAuthSecret(component.id)
+        val result = mcpClient.invokeTool(component, tool, argsJson, secret)
+        _uiState.update { it.copy(lastMcpResult = result) }
+        recordEvent("MCP tool ${tool.name} (${if (result.success) "OK" else "ERR"})")
+        return result
+    }
+
     fun invokeMcpTool(component: McpComponent, tool: McpToolDescriptor, argsJson: String) {
         _uiState.update { it.copy(mcpBusy = true) }
         viewModelScope.launch {
-            val secret = mcpRegistryStore.loadAuthSecret(component.id)
-            val result = mcpClient.invokeTool(component, tool, argsJson, secret)
+            val result = invokeMcpToolSuspend(component, tool, argsJson)
             _uiState.update {
                 it.copy(
                     mcpBusy = false,
-                    lastMcpResult = result,
                     bannerFeedback = "${tool.name}: ${if (result.success) "OK" else "ERR"} (${result.latencyMs}ms)"
                 )
             }
-            recordEvent("Invoked MCP tool ${tool.name} (${if (result.success) "OK" else "ERR"})")
         }
     }
 
@@ -1301,6 +1498,20 @@ class CommandCenterViewModel(application: Application) : AndroidViewModel(applic
     }
 
     fun exportMcpManifest(): String = mcpRegistryStore.exportManifestJson(_uiState.value.mcpComponents)
+
+    fun installSecOpsTemplates(selectedIds: Set<String>? = null) {
+        val (merged, addedCount) = mcpRegistryStore.mergeSecOpsTemplates(_uiState.value.mcpComponents, selectedIds)
+        _uiState.update {
+            it.copy(
+                mcpComponents = merged,
+                bannerFeedback = if (addedCount > 0) "Added $addedCount cybersecurity MCP toolset(s)."
+                else "Selected cybersecurity MCP toolset(s) already installed."
+            )
+        }
+        if (addedCount > 0) {
+            recordEvent("Installed $addedCount SecOps MCP preset(s)")
+        }
+    }
 
     // --- CLI / Web / Remote IDE Hub ---
 
@@ -1352,6 +1563,68 @@ class CommandCenterViewModel(application: Application) : AndroidViewModel(applic
         showBanner("Registered '${preset.name}' as an MCP bridge component.")
     }
 
+    // --- Network & Tailnet Service Auto-Discovery ---
+
+    fun discoverNetworkServices() {
+        val state = _uiState.value
+        if (state.isDiscoveringServices) return
+        val candidates = buildList {
+            state.serverConfig.host.takeIf { it.isNotBlank() }?.let { add(it) }
+            state.localTailscaleIp?.let { add(it) }
+            state.serverProfiles.forEach { add(it.host) }
+        }
+        _uiState.update { it.copy(isDiscoveringServices = true, bannerFeedback = "Scanning Tailnet hosts & LAN mDNS...") }
+        viewModelScope.launch {
+            val found = ServiceDiscoveryHelper.discoverEndpoints(getApplication(), candidates)
+            _uiState.update {
+                it.copy(
+                    isDiscoveringServices = false,
+                    discoveredServices = found,
+                    bannerFeedback = if (found.isEmpty()) "No open IDE/MCP/SSH ports or mDNS services found." else "Discovered ${found.size} live endpoint(s)."
+                )
+            }
+            recordEvent("Service discovery: ${found.size} endpoint(s)")
+        }
+    }
+
+    fun importDiscoveredEndpointToDev(ep: DiscoveredServiceEndpoint) {
+        val category = when (ep.kind) {
+            DiscoveredKind.WEB_IDE -> com.example.model.DevSystemCategory.WEB_IDE
+            DiscoveredKind.REMOTE_DESKTOP, DiscoveredKind.SSH_TERMINAL -> com.example.model.DevSystemCategory.REMOTE_DESKTOP_IDE
+            else -> com.example.model.DevSystemCategory.CLI_AGENT
+        }
+        val preset = DevSystemPreset(
+            id = "disc_${ep.host.replace(".", "_")}_${ep.port}",
+            name = ep.serviceName.take(40),
+            vendor = ep.source,
+            category = category,
+            description = "Auto-discovered on ${ep.host}:${ep.port}",
+            launchUrl = if (ep.suggestedUrl.startsWith("http")) ep.suggestedUrl else "",
+            commandTemplate = if (ep.kind == DiscoveredKind.SSH_TERMINAL) "ssh ${ep.host} -p ${ep.port} \"{prompt}\"" else "",
+            uriScheme = if (ep.kind == DiscoveredKind.SSH_TERMINAL) "ssh://" else "",
+            tags = listOf("discovered", ep.source.lowercase()),
+            builtIn = false
+        )
+        saveDevSystem(preset)
+        showBanner("Imported '${preset.name}' to Dev & IDE Hub.")
+    }
+
+    fun importDiscoveredEndpointToMcp(ep: DiscoveredServiceEndpoint) {
+        val url = if (ep.suggestedUrl.startsWith("http")) ep.suggestedUrl else "http://${ep.host}:${ep.port}/mcp"
+        val comp = McpComponent(
+            id = "mcp_disc_${ep.host.replace(".", "_")}_${ep.port}",
+            name = ep.serviceName.take(36),
+            description = "Auto-discovered via ${ep.source} on ${ep.host}:${ep.port}",
+            endpointUrl = url,
+            componentType = if (ep.kind == DiscoveredKind.MCP_SERVER) McpComponentType.MCP_SERVER else McpComponentType.REST_CONNECTOR,
+            authType = McpAuthType.NONE,
+            capabilities = listOf("discovered"),
+            tools = emptyList()
+        )
+        saveMcpComponent(comp, null)
+        discoverMcpTools(comp)
+    }
+
     // --- Multi-Host Tailscale Profiles ---
 
     fun saveServerProfile(label: String, config: ServerConfig) {
@@ -1373,19 +1646,118 @@ class CommandCenterViewModel(application: Application) : AndroidViewModel(applic
 
     fun switchServerProfile(profile: ServerProfile) {
         configStore.saveActiveProfileId(profile.id)
-        _uiState.update { it.copy(activeProfileId = profile.id) }
+        _uiState.update { cur ->
+            val resolvedMcp = McpRegistryStore.resolveAllEndpoints(
+                cur.mcpComponents,
+                profile.toServerConfig().baseUrl,
+                cur.serverProfiles,
+                profile.id
+            )
+            mcpRegistryStore.saveComponents(resolvedMcp)
+            cur.copy(activeProfileId = profile.id, mcpComponents = resolvedMcp)
+        }
         saveAndConnect(profile.toServerConfig())
     }
 
     fun deleteServerProfile(profileId: String) {
         val updated = _uiState.value.serverProfiles.filterNot { it.id == profileId }
         configStore.saveProfiles(updated)
-        _uiState.update {
-            it.copy(
+        _uiState.update { cur ->
+            val nextActive = if (cur.activeProfileId == profileId) null else cur.activeProfileId
+            val cleanedMcp = cur.mcpComponents.map { c ->
+                if (c.boundProfileId == profileId) c.copy(boundProfileId = "") else c
+            }
+            mcpRegistryStore.saveComponents(cleanedMcp)
+            cur.copy(
                 serverProfiles = updated,
-                activeProfileId = if (it.activeProfileId == profileId) null else it.activeProfileId
+                activeProfileId = nextActive,
+                mcpComponents = cleanedMcp
             )
         }
+    }
+
+    fun runFleetDiagnosticSweep(command: AllowlistedCommand = AllowlistedCommand.GIT_STATUS) {
+        val state = _uiState.value
+        val targets = if (state.serverProfiles.isNotEmpty()) {
+            state.serverProfiles
+        } else if (state.serverConfig.isConfigured) {
+            listOf(
+                ServerProfile(
+                    id = "active_host",
+                    label = "Active Host",
+                    host = state.serverConfig.host,
+                    port = state.serverConfig.port,
+                    authToken = state.serverConfig.authToken,
+                    approvalToken = state.serverConfig.approvalToken
+                )
+            )
+        } else emptyList()
+
+        if (targets.isEmpty() || state.isFleetRunning) {
+            showBanner("Configure a Tailscale host or save server profiles first.")
+            return
+        }
+
+        _uiState.update { it.copy(isFleetRunning = true, bannerFeedback = "Sweeping ${targets.size} Tailscale host(s) concurrently...") }
+        viewModelScope.launch {
+            val results = withContext(Dispatchers.IO) {
+                coroutineScope {
+                    targets.map { profile ->
+                        async {
+                            val start = System.currentTimeMillis()
+                            val cfg = profile.toServerConfig()
+                            val diagRes = client.runDiagnostic(cfg, command, null)
+                            val pendingRes = client.fetchPendingRequests(cfg)
+                            val elapsed = System.currentTimeMillis() - start
+                            diagRes.fold(
+                                onSuccess = { out ->
+                                    FleetHostResult(
+                                        profileId = profile.id,
+                                        label = profile.label,
+                                        host = profile.host,
+                                        reachable = true,
+                                        latencyMs = elapsed,
+                                        command = command.wireName,
+                                        exitCode = out.exitCode,
+                                        pendingCount = pendingRes.getOrNull()?.size ?: 0,
+                                        outputExcerpt = out.stdout.ifBlank { out.stderr }
+                                    )
+                                },
+                                onFailure = { err ->
+                                    FleetHostResult(
+                                        profileId = profile.id,
+                                        label = profile.label,
+                                        host = profile.host,
+                                        reachable = false,
+                                        latencyMs = elapsed,
+                                        command = command.wireName,
+                                        error = err.message ?: "Unreachable"
+                                    )
+                                }
+                            )
+                        }
+                    }.awaitAll()
+                }
+            }
+            val okCount = results.count { it.reachable }
+            _uiState.update {
+                it.copy(
+                    isFleetRunning = false,
+                    fleetResults = results,
+                    bannerFeedback = "Fleet sweep: $okCount/${results.size} host(s) reachable."
+                )
+            }
+            recordEvent("Fleet sweep (${command.wireName}): $okCount/${results.size} OK")
+        }
+    }
+
+    fun stageSarifFindingFix(filePath: String, findSnippet: String, remediationText: String) {
+        val cleanPath = filePath.trim().removePrefix("./")
+        if (cleanPath.isNotBlank() && TailscaleSecurity.validateRelativeWorkspacePath(cleanPath) == null) {
+            updateWorkspacePath(cleanPath)
+        }
+        importPatchSuggestion(findSnippet, remediationText)
+        selectTab(CommandTab.FILES)
     }
 
     // --- Diagnostic Baselines & Playbooks ---
@@ -1403,9 +1775,34 @@ class CommandCenterViewModel(application: Application) : AndroidViewModel(applic
     }
 
     fun addPlaybook(playbook: WorkflowPlaybook) {
-        val updated = (_uiState.value.playbooks + playbook).take(25)
+        val current = _uiState.value.playbooks
+        if (current.any { it.id == playbook.id }) {
+            showBanner("Playbook '${playbook.name}' is already installed.")
+            return
+        }
+        val updated = (current + playbook).take(60)
         configStore.savePlaybooks(updated)
         _uiState.update { it.copy(playbooks = updated, bannerFeedback = "Saved playbook '${playbook.name}'.") }
+    }
+
+    fun installScenarioPlaybooks(selectedIds: Set<String>? = null) {
+        val current = _uiState.value.playbooks
+        val existingIds = current.map { it.id }.toSet()
+        val toAdd = ScenarioPlaybooksCatalog.allScenarios()
+            .map { it.playbook }
+            .filter { selectedIds == null || it.id in selectedIds }
+            .filterNot { it.id in existingIds }
+        val updated = (current + toAdd).take(60)
+        if (toAdd.isNotEmpty()) {
+            configStore.savePlaybooks(updated)
+            recordEvent("Installed ${toAdd.size} scenario playbook(s)")
+        }
+        _uiState.update {
+            it.copy(
+                playbooks = updated,
+                bannerFeedback = if (toAdd.isNotEmpty()) "Added ${toAdd.size} scenario playbook(s)." else "All selected playbooks are already installed."
+            )
+        }
     }
 
     fun deletePlaybook(id: String) {
@@ -1445,22 +1842,284 @@ class CommandCenterViewModel(application: Application) : AndroidViewModel(applic
 
     // --- Network Services, USB / External Drives & Automated Backups ---
 
-    fun refreshHardwareSnapshot() {
+    fun refreshHardwareSnapshot(silent: Boolean = false) {
+        viewModelScope.launch {
+            refreshHardwareSnapshotSuspend(silent)
+        }
+    }
+
+    suspend fun refreshHardwareSnapshotSuspend(silent: Boolean = false) {
         val app = getApplication<Application>()
-        val snap = NetworkAndUsbDetector.inspectAll(app)
-        _uiState.update {
-            it.copy(
-                hardwareSnapshot = snap,
-                localTailscaleIp = snap.network.tailscaleIp ?: it.localTailscaleIp,
-                bannerFeedback = "Scanned: ${snap.network.primaryTransport} · ${snap.usbDevices.size} USB · ${snap.storageVolumes.count { v -> v.isRemovable }} external drive(s)."
+        val prevNfc = _uiState.value.hardwareSnapshot.nfc
+        val prevBle = _uiState.value.hardwareSnapshot.bluetooth.bleDiscoveredDevices
+        val snap = withContext(Dispatchers.IO) {
+            NetworkAndUsbDetector.inspectAll(
+                context = app,
+                readerModeActive = prevNfc.readerModeActive,
+                lastTag = prevNfc.lastTag,
+                existingBleDevices = prevBle
             )
         }
-        if (_uiState.value.backupSettings.autoBackupOnUsbAttach && snap.usbDevices.any { it.isStorage }) {
-            val usbTargets = _uiState.value.backupTargets.filter { it.enabled && it.kind == com.example.model.BackupTargetKind.USB_EXTERNAL }
+        _uiState.update { current ->
+            val updated = current.copy(
+                hardwareSnapshot = snap,
+                localTailscaleIp = snap.network.tailscaleIp ?: current.localTailscaleIp,
+                bannerFeedback = if (silent) current.bannerFeedback else {
+                    "Scanned: ${snap.network.primaryTransport} · ${snap.usbDevices.size} USB · ${snap.bluetooth.bondedDevices.size} BT · NFC ${if (snap.nfc.isEnabled) "ON" else "OFF"}"
+                }
+            )
+            updated.copy(predictiveRecommendations = recomputePredictive(updated))
+        }
+        if (!silent && _uiState.value.backupSettings.autoBackupOnUsbAttach && snap.usbDevices.any { it.isStorage }) {
+            val usbTargets = _uiState.value.backupTargets.filter { it.enabled && it.kind == BackupTargetKind.USB_EXTERNAL }
             if (usbTargets.isNotEmpty()) {
-                showBanner("USB storage detected! Ready to back up to ${usbTargets.size} linked drive target(s).")
+                showBanner("USB storage detected! Linked drive targets: ${usbTargets.size}.")
             }
         }
+    }
+
+    fun scanBluetoothLe() {
+        val app = getApplication<Application>()
+        if (!NetworkAndUsbDetector.hasBluetoothScanPermission(app)) {
+            showBanner("Grant Bluetooth Scan permission first.")
+            return
+        }
+        _uiState.update { cur ->
+            val bt = cur.hardwareSnapshot.bluetooth.copy(isScanningBle = true)
+            cur.copy(
+                hardwareSnapshot = cur.hardwareSnapshot.copy(bluetooth = bt),
+                bannerFeedback = "Scanning nearby Bluetooth Low Energy devices..."
+            )
+        }
+        viewModelScope.launch {
+            val bleList = NetworkAndUsbDetector.scanBleDevices(app)
+            val prevNfc = _uiState.value.hardwareSnapshot.nfc
+            val refreshed = withContext(Dispatchers.IO) {
+                NetworkAndUsbDetector.inspectAll(
+                    context = app,
+                    readerModeActive = prevNfc.readerModeActive,
+                    lastTag = prevNfc.lastTag,
+                    existingBleDevices = bleList
+                )
+            }
+            _uiState.update { cur ->
+                val updated = cur.copy(
+                    hardwareSnapshot = refreshed,
+                    bannerFeedback = "BLE scan complete: ${bleList.size} device(s), ${refreshed.bluetooth.bondedDevices.size} bonded."
+                )
+                updated.copy(predictiveRecommendations = recomputePredictive(updated))
+            }
+            recordEvent("BLE scan found ${bleList.size} peripheral(s)")
+        }
+    }
+
+    fun setNfcReaderModeActive(enabled: Boolean) {
+        val app = getApplication<Application>()
+        val nfc = NetworkAndUsbDetector.inspectNfc(
+            context = app,
+            readerModeActive = enabled,
+            lastTag = _uiState.value.hardwareSnapshot.nfc.lastTag
+        )
+        _uiState.update { cur ->
+            val updated = cur.copy(
+                hardwareSnapshot = cur.hardwareSnapshot.copy(nfc = nfc),
+                bannerFeedback = if (enabled) "NFC Reader Mode armed — tap any NDEF tag or smart card." else "NFC Reader Mode paused."
+            )
+            updated.copy(predictiveRecommendations = recomputePredictive(updated))
+        }
+    }
+
+    fun handleNfcTagEvent(event: NfcTagEvent) {
+        _uiState.update { cur ->
+            val nfc = cur.hardwareSnapshot.nfc.copy(lastTag = event)
+            val updated = cur.copy(
+                hardwareSnapshot = cur.hardwareSnapshot.copy(nfc = nfc),
+                triggerActivityLog = (listOf("${formatNow()} · NFC tap ${event.tagUidHex}: ${event.parsedActionSummary}") + cur.triggerActivityLog).take(25),
+                bannerFeedback = "NFC detected: ${event.parsedActionSummary}"
+            )
+            updated.copy(predictiveRecommendations = recomputePredictive(updated))
+        }
+        recordEvent("NFC tap (${event.tagUidHex})")
+
+        val directive = event.ndefRecords.firstNotNullOfOrNull { NfcAutomationHelper.parseDirective(it) }
+        val handledExplicitDirective = when (directive) {
+            is NfcAutomationHelper.ParsedNfcDirective.OnboardingUri -> {
+                OnboardingBundleParser.parse(directive.rawPayload)
+                    .onSuccess { saveAndConnect(it.toServerConfig()) }
+                    .onFailure { showBanner("Invalid NFC onboarding bundle: ${it.message}") }
+                true
+            }
+            is NfcAutomationHelper.ParsedNfcDirective.RunPlaybook -> {
+                if (findPlaybookById(directive.playbookId) != null) {
+                    _uiState.update { it.copy(pendingAutoPlaybookId = directive.playbookId) }
+                } else {
+                    showBanner("NFC playbook '${directive.playbookId}' not found in catalog.")
+                }
+                true
+            }
+            is NfcAutomationHelper.ParsedNfcDirective.StageScript -> {
+                val preset = ScenarioCommandScripts.allScripts().firstOrNull { it.id == directive.scriptIdOrCommand }
+                if (preset != null) {
+                    loadCommandScriptToTerminal(preset)
+                } else {
+                    queueSuggestedCommand(directive.scriptIdOrCommand)
+                }
+                true
+            }
+            is NfcAutomationHelper.ParsedNfcDirective.LaunchSwarm -> {
+                _uiState.update { it.copy(pendingAutoSwarmGoal = directive.goal) }
+                true
+            }
+            is NfcAutomationHelper.ParsedNfcDirective.TriggerBackups -> {
+                runAllBackupsNow()
+                true
+            }
+            is NfcAutomationHelper.ParsedNfcDirective.RawNote, null -> false
+        }
+
+        val needle = "${event.tagUidHex} ${event.ndefRecords.joinToString(" ")}"
+        val matches = TriggerRuleMatcher.findMatches(_uiState.value.triggerRules, AutomationTriggerKind.NFC_TAG_TAP, needle)
+        val filteredMatches = if (handledExplicitDirective) {
+            // Preserve explicit NDEF action directives from being overwritten by catch-all (blank filter) NFC rules.
+            matches.filter { it.matchFilter.isNotBlank() }
+        } else {
+            matches
+        }
+        filteredMatches.forEach { rule -> fireTriggerRule(rule, needle) }
+    }
+
+    fun simulateNfcTag(uidHex: String, payloadText: String) {
+        val ev = NfcAutomationHelper.simulateTagPayload(uidHex, payloadText)
+        handleNfcTagEvent(ev)
+    }
+
+    fun addTriggerRule(rule: AutomationTriggerRule) {
+        val updated = (_uiState.value.triggerRules + rule).take(25)
+        backupStore.saveTriggerRules(updated)
+        _uiState.update { it.copy(triggerRules = updated, bannerFeedback = "Added auto-trigger '${rule.name}'.") }
+        recordEvent("Added trigger rule: ${rule.name}")
+    }
+
+    fun toggleTriggerRule(ruleId: String, enabled: Boolean) {
+        val updated = _uiState.value.triggerRules.map { if (it.id == ruleId) it.copy(enabled = enabled) else it }
+        backupStore.saveTriggerRules(updated)
+        _uiState.update { it.copy(triggerRules = updated) }
+    }
+
+    fun deleteTriggerRule(ruleId: String) {
+        val updated = _uiState.value.triggerRules.filterNot { it.id == ruleId }
+        backupStore.saveTriggerRules(updated)
+        _uiState.update { it.copy(triggerRules = updated, bannerFeedback = "Removed auto-trigger rule.") }
+    }
+
+    fun testFireTriggerRule(rule: AutomationTriggerRule) {
+        fireTriggerRule(rule, "manual test")
+    }
+
+    fun evaluateAndFireAutoTriggers(kind: AutomationTriggerKind, signalDetail: String) {
+        val matches = TriggerRuleMatcher.findMatches(_uiState.value.triggerRules, kind, signalDetail)
+        if (matches.isEmpty()) return
+        matches.forEach { rule -> fireTriggerRule(rule, signalDetail) }
+    }
+
+    private fun fireTriggerRule(rule: AutomationTriggerRule, signalDetail: String) {
+        val stamp = formatNow()
+        val updatedRules = _uiState.value.triggerRules.map { r ->
+            if (r.id == rule.id) r.copy(lastFiredAt = stamp, fireCount = r.fireCount + 1) else r
+        }
+        backupStore.saveTriggerRules(updatedRules)
+        _uiState.update {
+            it.copy(
+                triggerRules = updatedRules,
+                triggerActivityLog = (listOf("$stamp · Fired '${rule.name}' ($signalDetail)") + it.triggerActivityLog).take(25)
+            )
+        }
+        recordEvent("Auto-trigger: ${rule.name}")
+
+        when (rule.actionKind) {
+            AutomationTriggerAction.RUN_PLAYBOOK -> {
+                val targetId = rule.targetIdOrPayload.ifBlank { "sc_gov_preflight" }
+                _uiState.update { it.copy(pendingAutoPlaybookId = targetId) }
+            }
+            AutomationTriggerAction.QUEUE_SCRIPT -> {
+                val preset = ScenarioCommandScripts.allScripts().firstOrNull { it.id == rule.targetIdOrPayload }
+                if (preset != null) {
+                    if (rule.requireApprovalGate) {
+                        loadCommandScriptToTerminal(preset)
+                    } else {
+                        queueSuggestedCommand(preset.command)
+                    }
+                } else if (rule.targetIdOrPayload.isNotBlank()) {
+                    queueSuggestedCommand(rule.targetIdOrPayload)
+                }
+            }
+            AutomationTriggerAction.RUN_BACKUPS -> {
+                runAllBackupsNow()
+            }
+            AutomationTriggerAction.LAUNCH_SWARM -> {
+                val goal = rule.targetIdOrPayload.ifBlank { "Security & hardware audit triggered by ${rule.triggerKind.label}" }
+                _uiState.update { it.copy(pendingAutoSwarmGoal = goal) }
+            }
+            AutomationTriggerAction.IMPORT_ONBOARDING -> {
+                OnboardingBundleParser.parse(rule.targetIdOrPayload)
+                    .onSuccess { saveAndConnect(it.toServerConfig()) }
+                    .onFailure { showBanner("Invalid trigger onboarding payload: ${it.message}") }
+            }
+        }
+    }
+
+    fun executePredictiveRecommendation(rec: PredictiveRecommendation) {
+        recordEvent("Predictive trigger: ${rec.title}")
+        when (rec.suggestedActionKind) {
+            AutomationTriggerAction.RUN_PLAYBOOK -> {
+                _uiState.update { it.copy(pendingAutoPlaybookId = rec.targetIdOrPayload) }
+            }
+            AutomationTriggerAction.QUEUE_SCRIPT -> {
+                val preset = ScenarioCommandScripts.allScripts().firstOrNull { it.id == rec.targetIdOrPayload }
+                if (preset != null) loadCommandScriptToTerminal(preset) else queueSuggestedCommand(rec.targetIdOrPayload)
+            }
+            AutomationTriggerAction.RUN_BACKUPS -> runAllBackupsNow()
+            AutomationTriggerAction.LAUNCH_SWARM -> _uiState.update { it.copy(pendingAutoSwarmGoal = rec.targetIdOrPayload) }
+            AutomationTriggerAction.IMPORT_ONBOARDING -> {
+                OnboardingBundleParser.parse(rec.targetIdOrPayload).getOrNull()?.let { p ->
+                    saveAndConnect(p.toServerConfig())
+                }
+            }
+        }
+    }
+
+    fun findPlaybookById(id: String): WorkflowPlaybook? =
+        _uiState.value.playbooks.firstOrNull { it.id == id }
+            ?: ScenarioPlaybooksCatalog.allScenarios().map { it.playbook }.firstOrNull { it.id == id }
+
+    fun clearPendingAutoPlaybook() {
+        _uiState.update { it.copy(pendingAutoPlaybookId = null) }
+    }
+
+    fun clearPendingAutoSwarm() {
+        _uiState.update { it.copy(pendingAutoSwarmGoal = null) }
+    }
+
+    private fun recomputePredictive(state: CommandCenterUiState): List<PredictiveRecommendation> {
+        val pendingCount = if (state.isLiveConnected) {
+            state.pendingJobs.size
+        } else {
+            state.localPreviewJobs.count { it.status == "pending_approval" }
+        }
+        val staleBackup = state.backupTargets.any { it.enabled } && state.backupHistory.isEmpty()
+        val driftCount = if (state.lastDiagnostic != null &&
+            state.baselines[state.lastDiagnostic.command] != null &&
+            state.baselines[state.lastDiagnostic.command]?.stdoutSnapshot != state.lastDiagnostic.stdout
+        ) 1 else 0
+
+        return PredictiveAutomationEngine.computeRecommendations(
+            snapshot = state.hardwareSnapshot,
+            pendingApprovals = pendingCount,
+            isLiveConnected = state.isLiveConnected,
+            enabledBackupTargets = state.backupTargets.count { it.enabled },
+            staleBackupDue = staleBackup,
+            driftDetectedCount = driftCount
+        )
     }
 
     fun addBackupTarget(target: BackupTarget) {
@@ -1485,22 +2144,53 @@ class CommandCenterViewModel(application: Application) : AndroidViewModel(applic
     }
 
     fun updateBackupSettings(settings: BackupAutomationSettings) {
-        backupStore.saveSettings(settings)
-        BackupAutomationWorker.applySchedule(getApplication(), settings)
-        _uiState.update { it.copy(backupSettings = settings) }
+        val merged = settings.copy(hasEncryptionPassphrase = backupStore.loadEncryptionPassphrase().isNotBlank())
+        backupStore.saveSettings(merged)
+        BackupAutomationWorker.applySchedule(getApplication(), merged)
+        _uiState.update { it.copy(backupSettings = merged) }
+    }
+
+    fun saveBackupEncryptionPassphrase(passphrase: String) {
+        backupStore.saveEncryptionPassphrase(passphrase)
+        val hasPass = backupStore.loadEncryptionPassphrase().isNotBlank()
+        val updated = _uiState.value.backupSettings.copy(
+            hasEncryptionPassphrase = hasPass,
+            encryptWithPassphrase = if (hasPass) true else false
+        )
+        backupStore.saveSettings(updated)
+        BackupAutomationWorker.applySchedule(getApplication(), updated)
+        _uiState.update {
+            it.copy(
+                backupSettings = updated,
+                bannerFeedback = if (hasPass) "Saved AES-256-GCM backup passphrase." else "Cleared backup passphrase."
+            )
+        }
     }
 
     fun runBackupTargetNow(target: BackupTarget, extraVaultMarkdown: String = "", extraAuditSummary: String = "") {
+        val settings = _uiState.value.backupSettings
+        val retention = settings.retentionCount
+        val passphrase = if (settings.encryptWithPassphrase) backupStore.loadEncryptionPassphrase() else ""
         _uiState.update { it.copy(isBusy = true, bannerFeedback = "Backing up to '${target.label}'...") }
         viewModelScope.launch {
             val log = withContext(Dispatchers.IO) {
-                BackupAutomationStore.writeBackupToTarget(getApplication(), target, extraVaultMarkdown, extraAuditSummary)
+                BackupAutomationStore.writeBackupToTarget(
+                    context = getApplication(),
+                    target = target,
+                    extraVaultExport = extraVaultMarkdown,
+                    extraAuditSummary = extraAuditSummary,
+                    retentionCount = retention,
+                    encryptionPassphrase = passphrase
+                )
+            }
+            if (!log.success) {
+                BackupAutomationWorker.enqueueImmediateBackup(getApplication(), target.id)
             }
             backupStore.appendHistory(log)
             val updatedTargets = _uiState.value.backupTargets.map {
                 if (it.id == target.id) it.copy(
                     lastRunAt = log.timestamp,
-                    lastStatus = if (log.success) "OK · ${NetworkAndUsbDetector.formatBytes(log.sizeBytes)}" else "ERR: ${log.message.take(40)}",
+                    lastStatus = if (log.success) "OK · ${NetworkAndUsbDetector.formatBytes(log.sizeBytes)}" else "RETRY QUEUED: ${log.message.take(32)}",
                     lastSizeBytes = log.sizeBytes
                 ) else it
             }
@@ -1510,10 +2200,53 @@ class CommandCenterViewModel(application: Application) : AndroidViewModel(applic
                     isBusy = false,
                     backupTargets = updatedTargets,
                     backupHistory = backupStore.loadHistory(),
-                    bannerFeedback = if (log.success) "Backup saved to '${target.label}' (${NetworkAndUsbDetector.formatBytes(log.sizeBytes)})." else "Backup error: ${log.message}"
+                    bannerFeedback = if (log.success) "Backup saved to '${target.label}' (${NetworkAndUsbDetector.formatBytes(log.sizeBytes)})." else "Backup error (queued durable retry): ${log.message}"
                 )
             }
         }
+    }
+
+    suspend fun runAllBackupsSuspend(extraVaultMarkdown: String = "", extraAuditSummary: String = ""): Int {
+        val enabledTargets = _uiState.value.backupTargets.filter { it.enabled }
+        if (enabledTargets.isEmpty()) return 0
+        val settings = _uiState.value.backupSettings
+        val retention = settings.retentionCount
+        val passphrase = if (settings.encryptWithPassphrase) backupStore.loadEncryptionPassphrase() else ""
+        val logs = withContext(Dispatchers.IO) {
+            enabledTargets.map { t ->
+                val log = BackupAutomationStore.writeBackupToTarget(
+                    context = getApplication(),
+                    target = t,
+                    extraVaultExport = extraVaultMarkdown,
+                    extraAuditSummary = extraAuditSummary,
+                    retentionCount = retention,
+                    encryptionPassphrase = passphrase
+                )
+                backupStore.appendHistory(log)
+                t.id to log
+            }
+        }
+        val logMap = logs.toMap()
+        if (logs.any { !it.second.success }) {
+            BackupAutomationWorker.enqueueImmediateBackup(getApplication())
+        }
+        val updatedTargets = _uiState.value.backupTargets.map { t ->
+            val l = logMap[t.id]
+            if (l != null) t.copy(
+                lastRunAt = l.timestamp,
+                lastStatus = if (l.success) "OK · ${NetworkAndUsbDetector.formatBytes(l.sizeBytes)}" else "ERR: ${l.message.take(40)}",
+                lastSizeBytes = l.sizeBytes
+            ) else t
+        }
+        backupStore.saveTargets(updatedTargets)
+        val okCount = logs.count { it.second.success }
+        _uiState.update {
+            it.copy(
+                backupTargets = updatedTargets,
+                backupHistory = backupStore.loadHistory()
+            )
+        }
+        return okCount
     }
 
     fun runAllBackupsNow(extraVaultMarkdown: String = "", extraAuditSummary: String = "") {
@@ -1524,33 +2257,61 @@ class CommandCenterViewModel(application: Application) : AndroidViewModel(applic
         }
         _uiState.update { it.copy(isBusy = true, bannerFeedback = "Running ${enabledTargets.size} backup(s)...") }
         viewModelScope.launch {
-            val logs = withContext(Dispatchers.IO) {
-                enabledTargets.map { t ->
-                    val log = BackupAutomationStore.writeBackupToTarget(getApplication(), t, extraVaultMarkdown, extraAuditSummary)
-                    backupStore.appendHistory(log)
-                    t.id to log
-                }
-            }
-            val logMap = logs.toMap()
-            val updatedTargets = _uiState.value.backupTargets.map { t ->
-                val l = logMap[t.id]
-                if (l != null) t.copy(
-                    lastRunAt = l.timestamp,
-                    lastStatus = if (l.success) "OK · ${NetworkAndUsbDetector.formatBytes(l.sizeBytes)}" else "ERR: ${l.message.take(40)}",
-                    lastSizeBytes = l.sizeBytes
-                ) else t
-            }
-            backupStore.saveTargets(updatedTargets)
-            val okCount = logs.count { it.second.success }
+            val okCount = runAllBackupsSuspend(extraVaultMarkdown, extraAuditSummary)
             _uiState.update {
                 it.copy(
                     isBusy = false,
-                    backupTargets = updatedTargets,
-                    backupHistory = backupStore.loadHistory(),
-                    bannerFeedback = "Completed $okCount/${enabledTargets.size} backup(s)."
+                    bannerFeedback = if (okCount < enabledTargets.size) {
+                        "Completed $okCount/${enabledTargets.size} backup(s) (queued durable retry for failures)."
+                    } else {
+                        "Completed $okCount/${enabledTargets.size} backup(s)."
+                    }
                 )
             }
         }
+    }
+
+    fun restoreBackupFromUri(uri: Uri, passphrase: String = "", onVaultMarkdown: ((String) -> Unit)? = null) {
+        _uiState.update { it.copy(isBusy = true, pendingRestorePassphraseUri = null, bannerFeedback = "Restoring backup archive...") }
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val bytes = getApplication<Application>().contentResolver.openInputStream(uri)?.use { stream ->
+                        TailscaleSecurity.readBoundedBytes(stream, 4L * 1024L * 1024L)
+                    } ?: error("Could not read selected backup file.")
+                    BackupAutomationStore.restoreBackupBundle(getApplication(), bytes, passphrase).getOrThrow()
+                }
+            }
+            result.onSuccess { summary ->
+                val cfg = configStore.load()
+                _uiState.update {
+                    it.copy(
+                        isBusy = false,
+                        mcpComponents = mcpRegistryStore.loadComponents(cfg.baseUrl),
+                        devSystems = devWorkspaceStore.loadSystems(),
+                        serverProfiles = configStore.loadProfiles(),
+                        bannerFeedback = "Restored ${summary.mcpRestored} MCP, ${summary.devSystemsRestored} IDE/CLI, ${summary.profilesRestored} profile(s)."
+                    )
+                }
+                if (summary.vaultMarkdown.isNotBlank()) {
+                    onVaultMarkdown?.invoke(summary.vaultMarkdown)
+                }
+                recordEvent("Restored backup (${summary.createdAt.ifBlank { "archive" }})")
+            }.onFailure { err ->
+                val needsPass = err is BackupEncryptionHelper.PassphraseRequiredException
+                _uiState.update {
+                    it.copy(
+                        isBusy = false,
+                        pendingRestorePassphraseUri = if (needsPass) uri.toString() else null,
+                        bannerFeedback = "Restore failed: ${err.message}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun dismissRestorePassphrasePrompt() {
+        _uiState.update { it.copy(pendingRestorePassphraseUri = null) }
     }
 
     private fun recordEvent(name: String) {

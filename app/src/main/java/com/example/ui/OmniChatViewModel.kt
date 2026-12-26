@@ -9,38 +9,57 @@ import com.example.data.MultiProviderAiClient
 import com.example.data.OmniChatAiService
 import com.example.data.OmniChatRepository
 import com.example.domain.CompressionEngine
+import com.example.domain.CryptoSecurityHelper
+import com.example.domain.MultiAgentOrchestrator
 import com.example.domain.PiiMasker
 import com.example.domain.RagMatchResult
 import com.example.domain.SemanticRagEngine
 import com.example.domain.VaultConflictHint
 import com.example.model.AgentPersona
+import com.example.model.AgentSkillPreset
 import com.example.model.AiProvider
 import com.example.model.ArenaReply
 import com.example.model.BatchExtractionResult
 import com.example.model.ChatMessage
+import com.example.model.SwarmRunState
+import com.example.model.SwarmTaskSpec
 import com.example.model.ChatThread
 import com.example.model.ExtractionRecord
 import com.example.model.GraphEdge
 import com.example.model.GraphNode
+import com.example.model.McpComponent
+import com.example.model.McpInvocationResult
+import com.example.model.McpToolDescriptor
 import com.example.model.ParsedVaultArchive
+import com.example.model.PendingMcpToolCall
 import com.example.model.PromptTemplate
 import com.example.model.ProviderUsageStats
 import com.example.model.SecurityClearance
 import com.example.model.UserAbacProfile
 import com.example.model.VaultNote
 import com.example.model.VaultSubTab
+import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import java.util.UUID
-import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private const val OMNI_VM_TAG = "OmniChatViewModel"
 
@@ -65,10 +84,15 @@ data class OmniChatUiState(
     val arenaProviders: Set<AiProvider> = setOf(AiProvider.GEMINI),
     val arenaReplies: List<ArenaReply> = emptyList(),
     val isArenaRunning: Boolean = false,
-    // Chat threads & Prompt library
+    // Chat threads, compaction & Prompt library
     val threads: List<ChatThread> = emptyList(),
     val activeThreadId: String = "thread_main",
+    val threadSummaries: Map<String, String> = emptyMap(),
+    val isCompacting: Boolean = false,
     val prompts: List<PromptTemplate> = emptyList(),
+    // Autonomous MCP Tool Calling
+    val mcpToolCallingEnabled: Boolean = true,
+    val pendingMcpToolCalls: List<PendingMcpToolCall> = emptyList(),
     // Chat controls
     val selectedAgentId: String? = null,
     val chatInput: String = "",
@@ -95,7 +119,10 @@ data class OmniChatUiState(
     val graphSearchQuery: String = "",
     val graphTypeFilter: String = "ALL",
     // Vault conflict hints
-    val vaultConflicts: List<VaultConflictHint> = emptyList()
+    val vaultConflicts: List<VaultConflictHint> = emptyList(),
+    // Debounced off-main-thread previews
+    val secretFindings: List<com.example.domain.SecretScanFinding> = emptyList(),
+    val previewRagMatches: RagMatchResult = RagMatchResult(emptyList(), emptyList(), "", emptyList())
 ) {
     val activeAgent: AgentPersona?
         get() = agents.firstOrNull { it.id == selectedAgentId && it.active }
@@ -104,10 +131,26 @@ data class OmniChatUiState(
     val activeModel: String
         get() = selectedModels[activeProvider] ?: activeProvider.defaultModel
 
-    val previewRagMatches: RagMatchResult
-        get() = if (useRagContext && chatInput.trim().length >= 3) {
-            SemanticRagEngine.retrieve(chatInput, notes, graphNodes, topNotes = 2, topNodes = 3)
-        } else RagMatchResult(emptyList(), emptyList(), "", emptyList())
+    val visibleThreadMessages: List<ChatMessage>
+        get() = chatMessages.filter { msg ->
+            if (activeThreadId == "thread_main") {
+                !msg.agentId.contains("::") || msg.agentId.startsWith("thread_main::")
+            } else {
+                msg.agentId.startsWith("${activeThreadId}::")
+            }
+        }
+
+    val activeThreadSummary: String
+        get() = threadSummaries[activeThreadId].orEmpty()
+
+    val threadTokenEstimate: Int
+        get() {
+            val chars = visibleThreadMessages.sumOf { it.content.length } + activeThreadSummary.length
+            return (chars / 4).coerceAtLeast(if (visibleThreadMessages.isNotEmpty()) 1 else 0)
+        }
+
+    val secretFindingsCount: Int
+        get() = if (piiMaskEnabled) 0 else secretFindings.size
 }
 
 /**
@@ -125,27 +168,88 @@ class OmniChatViewModel(
     private val multiProviderClient: MultiProviderAiClient = MultiProviderAiClient()
 ) : ViewModel() {
 
-    private val _uiState = MutableStateFlow(loadInitialState())
+    private var mcpComponentsProvider: () -> List<McpComponent> = { emptyList() }
+    private var mcpToolExecutor: (suspend (McpComponent, McpToolDescriptor, String) -> McpInvocationResult)? = null
+
+    private val swarmOrchestrator = MultiAgentOrchestrator()
+    val swarmState: StateFlow<SwarmRunState> = swarmOrchestrator.state
+
+    private val _streamingReplyFlow = MutableStateFlow("")
+    val streamingReplyFlow: StateFlow<String> = _streamingReplyFlow.asStateFlow()
+
+    private val _uiState = MutableStateFlow(OmniChatUiState())
     val uiState: StateFlow<OmniChatUiState> = _uiState.asStateFlow()
 
     init {
+        hydrateStoresAsync()
+        observeDebouncedChatPreviews()
         if (userId.isNotBlank()) {
             startObservers()
         }
     }
 
-    private fun loadInitialState(): OmniChatUiState {
-        val loadedThreads = providerKeyStore.loadThreads()
-        return OmniChatUiState(
-            activeProvider = providerKeyStore.loadActiveProvider(),
-            selectedModels = AiProvider.entries.associateWith { providerKeyStore.loadSelectedModel(it) },
-            configuredProviders = providerKeyStore.configuredMap(),
-            autoFallbackEnabled = providerKeyStore.isAutoFallbackEnabled(),
-            providerUsage = providerKeyStore.loadUsageStats(),
-            threads = loadedThreads,
-            activeThreadId = loadedThreads.firstOrNull()?.id ?: "thread_main",
-            prompts = providerKeyStore.loadPrompts()
-        )
+    private fun hydrateStoresAsync() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val loadedThreads = providerKeyStore.loadThreads()
+            val activeProv = providerKeyStore.loadActiveProvider()
+            val models = AiProvider.entries.associateWith { providerKeyStore.loadSelectedModel(it) }
+            val configured = providerKeyStore.configuredMap()
+            val autoFallback = providerKeyStore.isAutoFallbackEnabled()
+            val usage = providerKeyStore.loadUsageStats()
+            val summaries = providerKeyStore.loadThreadSummaries()
+            val prompts = providerKeyStore.loadPrompts()
+            _uiState.update {
+                it.copy(
+                    activeProvider = activeProv,
+                    selectedModels = models,
+                    configuredProviders = configured,
+                    autoFallbackEnabled = autoFallback,
+                    providerUsage = usage,
+                    threads = loadedThreads,
+                    activeThreadId = loadedThreads.firstOrNull()?.id ?: "thread_main",
+                    threadSummaries = summaries,
+                    prompts = prompts
+                )
+            }
+        }
+    }
+
+    @OptIn(FlowPreview::class, ExperimentalCoroutinesApi::class)
+    private fun observeDebouncedChatPreviews() {
+        viewModelScope.launch {
+            _uiState
+                .map { Triple(it.chatInput, it.useRagContext, it.piiMaskEnabled) to (it.notes to it.graphNodes) }
+                .distinctUntilChanged()
+                .debounce(180L)
+                .mapLatest { (flags, corpus) ->
+                    val (input, ragOn, maskOn) = flags
+                    val (notes, nodes) = corpus
+                    val findings = if (!maskOn && input.isNotBlank()) {
+                        CryptoSecurityHelper.scanForSecrets(input)
+                    } else emptyList()
+                    val rag = if (ragOn && input.trim().length >= 3) {
+                        SemanticRagEngine.retrieve(input, notes, nodes, topNotes = 2, topNodes = 3)
+                    } else RagMatchResult(emptyList(), emptyList(), "", emptyList())
+                    findings to rag
+                }
+                .flowOn(Dispatchers.Default)
+                .collect { (findings, rag) ->
+                    _uiState.update { it.copy(secretFindings = findings, previewRagMatches = rag) }
+                }
+        }
+    }
+
+    override fun onCleared() {
+        swarmOrchestrator.cancelAll()
+        super.onCleared()
+    }
+
+    fun bindMcpBridge(
+        componentsProvider: () -> List<McpComponent>,
+        executor: suspend (McpComponent, McpToolDescriptor, String) -> McpInvocationResult
+    ) {
+        mcpComponentsProvider = componentsProvider
+        mcpToolExecutor = executor
     }
 
     fun refreshProviderConfig() {
@@ -249,6 +353,7 @@ class OmniChatViewModel(
                             ArenaReply(provider, res.modelUsed, res.text, elapsed, (rag?.citations.orEmpty() + res.citations).distinct())
                         }
                     }.getOrElse { err ->
+                        if (err is CancellationException && err !is TimeoutCancellationException) throw err
                         val elapsed = System.currentTimeMillis() - start
                         providerKeyStore.recordUsage(provider, elapsed, 0L, true)
                         ArenaReply(provider, modelName, "", elapsed, emptyList(), err.message ?: "Request failed")
@@ -264,6 +369,98 @@ class OmniChatViewModel(
                     statusBanner = "Arena comparison finished (${replies.size} replies)."
                 )
             }
+        }
+    }
+
+    // --- Multi-Agent Simultaneous Swarm & Structured Skills ---
+
+    fun launchSwarm(
+        goal: String,
+        presetName: String,
+        tasks: List<SwarmTaskSpec>,
+        enableCritic: Boolean
+    ) {
+        val state = _uiState.value
+        if (swarmState.value.isRunning || tasks.isEmpty()) return
+        val ragContext = if (state.useRagContext) {
+            buildRagContextWithCitations(state, goal).first
+        } else ""
+        val components = mcpComponentsProvider()
+        val allowFallback = state.autoFallbackEnabled
+
+        _uiState.update { it.copy(statusBanner = "Launching ${tasks.size} parallel agent workers...") }
+        viewModelScope.launch {
+            val result = swarmOrchestrator.runSwarm(
+                goal = goal,
+                presetName = presetName,
+                tasks = tasks,
+                enableCriticPass = enableCritic,
+                ragContext = ragContext,
+                mcpComponents = components,
+                applyPiiMask = state.piiMaskEnabled,
+                aiExecutor = MultiAgentOrchestrator.AiTaskExecutor { preferred, sysPrompt, userPrompt ->
+                    val start = System.currentTimeMillis()
+                    var used = preferred
+                    val model = state.selectedModels[preferred] ?: preferred.defaultModel
+                    val reply = runCatching {
+                        val out = runProviderWithOptionalFallback(
+                            primary = preferred,
+                            primaryModel = model,
+                            agent = null,
+                            ragContext = "",
+                            history = emptyList(),
+                            prompt = userPrompt,
+                            image = null,
+                            allowFallback = allowFallback,
+                            extraSystemAppendix = sysPrompt,
+                            onUsedProvider = { used = it },
+                            streamToUi = false
+                        )
+                        out.first
+                    }.onSuccess { text ->
+                        providerKeyStore.recordUsage(used, System.currentTimeMillis() - start, (userPrompt.length + text.length) / 4L, false)
+                    }.onFailure { err ->
+                        if (err is CancellationException && err !is TimeoutCancellationException) throw err
+                        providerKeyStore.recordUsage(used, System.currentTimeMillis() - start, 0L, true)
+                    }.getOrThrow()
+                    used to reply
+                },
+                mcpInvoker = mcpToolExecutor?.let { exec ->
+                    MultiAgentOrchestrator.ReadOnlyMcpInvoker { comp, tool, argsJson ->
+                        exec(comp, tool, argsJson)
+                    }
+                }
+            )
+            _uiState.update {
+                it.copy(
+                    providerUsage = providerKeyStore.loadUsageStats(),
+                    statusBanner = "Swarm finished (${result.workers.count { w -> w.status == com.example.model.SwarmWorkerStatus.DONE }}/${result.workers.size} ok in ${result.totalElapsedMs}ms)."
+                )
+            }
+        }
+    }
+
+    fun cancelSwarmWorker(taskId: String) {
+        swarmOrchestrator.cancelWorker(taskId)
+    }
+
+    fun cancelAllSwarm() {
+        swarmOrchestrator.cancelAll()
+        _uiState.update { it.copy(statusBanner = "Stopped parallel agent swarm.") }
+    }
+
+    fun applySkillPreset(skill: AgentSkillPreset) {
+        val state = _uiState.value
+        val matchedAgent = state.agents.firstOrNull { a ->
+            a.active && (a.toolset.any { t -> t in skill.recommendedTools } ||
+                a.name.contains(skill.category, ignoreCase = true))
+        }
+        _uiState.update {
+            it.copy(
+                selectedAgentId = matchedAgent?.id ?: it.selectedAgentId,
+                chatInput = "[Skill: ${skill.name}]\n${skill.suggestedPrompt}",
+                statusBanner = "Loaded skill '${skill.name}'."
+            )
         }
     }
 
@@ -322,6 +519,126 @@ class OmniChatViewModel(
             }
             _uiState.update {
                 it.copy(statusBanner = "Restored $restored note(s) from .zlib archive to Vault.")
+            }
+        }
+    }
+
+    fun restoreMarkdownVaultBackup(markdown: String) {
+        if (markdown.isBlank()) return
+        val sections = Regex("""^##\s+(.+?)\s+\[([A-Z0-9_-]+)/([a-zA-Z]+)]\s*\n(.*?)(?=^##\s+|\z)""", setOf(RegexOption.MULTILINE, RegexOption.DOT_MATCHES_ALL))
+            .findAll(markdown)
+            .toList()
+        if (sections.isEmpty()) return
+        viewModelScope.launch {
+            val existingTitles = _uiState.value.notes.map { it.title.lowercase() }.toSet()
+            var imported = 0
+            sections.take(30).forEach { match ->
+                val title = match.groupValues[1].trim()
+                val dept = match.groupValues[2].trim().ifBlank { "OPS" }
+                val clearance = SecurityClearance.fromWire(match.groupValues[3].trim())
+                val body = match.groupValues[4].trim()
+                if (title.isNotEmpty() && title.lowercase() !in existingTitles && body.isNotEmpty()) {
+                    repository.saveNote(null, title, body, listOf("backup-restore"), dept, clearance, "backup")
+                        .onSuccess { imported++ }
+                }
+            }
+            if (imported > 0) {
+                _uiState.update { it.copy(statusBanner = "Merged $imported restored note(s) into Notes Vault.") }
+            }
+        }
+    }
+
+    fun toggleMcpToolCalling(enabled: Boolean) {
+        _uiState.update {
+            it.copy(
+                mcpToolCallingEnabled = enabled,
+                statusBanner = if (enabled) "Autonomous MCP tool loop enabled (read-only auto, mutating gated)." else "Autonomous MCP tool loop paused."
+            )
+        }
+    }
+
+    fun dismissPendingMcpTool(callId: String) {
+        _uiState.update { it.copy(pendingMcpToolCalls = it.pendingMcpToolCalls.filterNot { c -> c.id == callId }) }
+    }
+
+    fun approvePendingMcpTool(callId: String) {
+        val state = _uiState.value
+        val call = state.pendingMcpToolCalls.firstOrNull { it.id == callId } ?: return
+        val executor = mcpToolExecutor ?: return
+        val comp = mcpComponentsProvider().firstOrNull { it.id == call.componentId }
+        val tool = comp?.tools?.firstOrNull { it.name == call.toolName }
+        _uiState.update { it.copy(pendingMcpToolCalls = it.pendingMcpToolCalls.filterNot { c -> c.id == callId }) }
+        if (comp == null || tool == null) {
+            _uiState.update { it.copy(statusBanner = "MCP tool '${call.toolName}' is no longer registered.") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isAiStreaming = true, streamingReplyText = "Executing approved MCP tool ${comp.name}/${tool.name}...") }
+            val result = executor(comp, tool, call.argsJson)
+            val obsText = "[Approved MCP Tool: ${comp.name}/${tool.name} (${if (result.success) "OK" else "ERR"})]\n```json\n${result.outputJson.take(1800)}\n```"
+            val encodedAgentId = encodeThreadAgentId(state.activeThreadId, state.activeAgent?.id ?: "default")
+            val label = "${state.activeAgent?.name ?: "OmniChat Copilot"} · MCP"
+            repository.addChatMessage("model", obsText, encodedAgentId, label, 0)
+            _uiState.update {
+                it.copy(
+                    isAiStreaming = false,
+                    streamingReplyText = "",
+                    statusBanner = "Executed approved MCP tool '${tool.name}' (${result.latencyMs}ms)."
+                )
+            }
+        }
+    }
+
+    fun compactActiveThread() {
+        val state = _uiState.value
+        val threadMsgs = state.visibleThreadMessages
+        if (threadMsgs.size < 4 || state.isCompacting) {
+            _uiState.update { it.copy(statusBanner = "Need at least 4 messages in this thread to compact.") }
+            return
+        }
+        val toCompact = threadMsgs.dropLast(4)
+        val threadId = state.activeThreadId
+        _uiState.update { it.copy(isCompacting = true, statusBanner = "Compacting ${toCompact.size} older turn(s)...") }
+
+        viewModelScope.launch {
+            val transcript = buildString {
+                val prior = state.threadSummaries[threadId].orEmpty()
+                if (prior.isNotBlank()) {
+                    appendLine("PRIOR SUMMARY:\n$prior\n")
+                }
+                toCompact.forEach { m ->
+                    appendLine("${m.role.uppercase()}: ${m.content.take(500)}")
+                }
+            }
+            val summaryText = runCatching {
+                runProviderWithOptionalFallback(
+                    primary = state.activeProvider,
+                    primaryModel = state.activeModel,
+                    agent = null,
+                    ragContext = "",
+                    history = emptyList(),
+                    prompt = "Condense the following conversation transcript into a dense, factual <= 1200 char engineering memory summary preserving decisions, file paths, commands, and open risks:\n\n$transcript",
+                    image = null,
+                    allowFallback = state.autoFallbackEnabled,
+                    extraSystemAppendix = "",
+                    onUsedProvider = {}
+                ).first
+            }.getOrElse { err ->
+                if (err is CancellationException && err !is TimeoutCancellationException) throw err
+                toCompact.takeLast(6).joinToString(" | ") { "${it.role}: ${it.content.take(110)}" }.take(1200)
+            }
+
+            providerKeyStore.saveThreadSummary(threadId, summaryText)
+            val idsToDelete = toCompact.map { it.id }.filter { it.isNotBlank() }
+            if (idsToDelete.isNotEmpty()) {
+                repository.clearChatHistory(idsToDelete)
+            }
+            _uiState.update {
+                it.copy(
+                    isCompacting = false,
+                    threadSummaries = providerKeyStore.loadThreadSummaries(),
+                    statusBanner = "Compacted ${toCompact.size} turns into persistent thread memory."
+                )
             }
         }
     }
@@ -527,7 +844,8 @@ class OmniChatViewModel(
         val promptToSend = masked?.maskedText ?: raw
         val redactedCount = masked?.redactionCount ?: 0
         val agent = state.activeAgent
-        val agentId = agent?.id ?: "default"
+        val rawAgentId = agent?.id ?: "default"
+        val encodedAgentId = encodeThreadAgentId(state.activeThreadId, rawAgentId)
         val agentDisplay = agent?.name ?: "OmniChat Copilot"
         val providerLabel = "$agentDisplay · ${provider.displayName}"
         val imageToSend = state.attachedImage
@@ -536,9 +854,12 @@ class OmniChatViewModel(
         } else {
             "" to emptyList()
         }
+        val threadHistory = state.visibleThreadMessages
+        val mcpCatalogAppendix = buildSystemAppendix(state)
 
         val userNote = if (imageToSend != null) "[Image attached] $promptToSend" else promptToSend
 
+        _streamingReplyFlow.value = ""
         _uiState.update {
             it.copy(
                 chatInput = if (overridePrompt == null) "" else it.chatInput,
@@ -551,7 +872,7 @@ class OmniChatViewModel(
         }
 
         viewModelScope.launch {
-            repository.addChatMessage("user", userNote, agentId, agentDisplay, redactedCount)
+            repository.addChatMessage("user", userNote, encodedAgentId, agentDisplay, redactedCount)
                 .onFailure { err ->
                     _uiState.update { it.copy(statusBanner = "Failed to save message: ${err.message}") }
                 }
@@ -559,29 +880,122 @@ class OmniChatViewModel(
             val startedMs = System.currentTimeMillis()
             var usedProvider = provider
             try {
-                val (replyText, webCitations) = runProviderWithOptionalFallback(
-                    primary = provider,
-                    primaryModel = modelName,
-                    agent = agent,
-                    ragContext = ragContext,
-                    history = state.chatMessages,
-                    prompt = promptToSend,
-                    image = imageToSend,
-                    allowFallback = state.autoFallbackEnabled,
-                    onUsedProvider = { usedProvider = it }
-                )
+                var currentPrompt = promptToSend
+                var currentImage: Bitmap? = imageToSend
+                var hop = 0
+                val maxHops = if (state.mcpToolCallingEnabled && mcpToolExecutor != null) 3 else 0
+                val accumulatedToolNotes = mutableListOf<String>()
+                val seenToolCalls = mutableSetOf<String>()
+                var webCitationsAccum = emptyList<String>()
+                var finalReplyText = ""
+
+                while (true) {
+                    val (hopReply, hopCitations) = runProviderWithOptionalFallback(
+                        primary = provider,
+                        primaryModel = modelName,
+                        agent = agent,
+                        ragContext = ragContext,
+                        history = threadHistory,
+                        prompt = currentPrompt,
+                        image = currentImage,
+                        allowFallback = state.autoFallbackEnabled,
+                        extraSystemAppendix = mcpCatalogAppendix,
+                        onUsedProvider = { usedProvider = it }
+                    )
+                    webCitationsAccum = (webCitationsAccum + hopCitations).distinct()
+                    val directives = if (state.mcpToolCallingEnabled) parseMcpDirectives(hopReply) else emptyList()
+
+                    if (directives.isEmpty() || hop >= maxHops || mcpToolExecutor == null) {
+                        finalReplyText = cleanMcpDirectives(hopReply)
+                        break
+                    }
+
+                    val enabledComponents = mcpComponentsProvider().filter { it.enabled && it.endpointUrl.isNotBlank() }
+                    val executor = mcpToolExecutor
+                    val newPendingMutating = mutableListOf<PendingMcpToolCall>()
+                    val readTasks = mutableListOf<Triple<McpComponent, McpToolDescriptor, String>>()
+
+                    directives.forEach { d ->
+                        val comp = enabledComponents.firstOrNull {
+                            it.id.equals(d.componentId, ignoreCase = true) ||
+                                it.name.equals(d.componentId, ignoreCase = true)
+                        } ?: enabledComponents.firstOrNull { c -> c.tools.any { it.name == d.toolName } }
+                        val tool = comp?.tools?.firstOrNull { it.name == d.toolName }
+
+                        if (comp != null && tool != null && executor != null) {
+                            val sig = "${comp.id}/${tool.name}:${d.argsJson.trim()}"
+                            if (tool.isReadOnly) {
+                                if (seenToolCalls.add(sig)) {
+                                    readTasks.add(Triple(comp, tool, d.argsJson))
+                                }
+                            } else {
+                                newPendingMutating.add(
+                                    PendingMcpToolCall(
+                                        id = "mcpcall_${UUID.randomUUID().toString().take(8)}",
+                                        componentId = comp.id,
+                                        componentName = comp.name,
+                                        toolName = tool.name,
+                                        argsJson = d.argsJson,
+                                        isReadOnly = false,
+                                        requestedAtPrompt = promptToSend.take(120)
+                                    )
+                                )
+                            }
+                        }
+                    }
+
+                    if (newPendingMutating.isNotEmpty()) {
+                        _uiState.update {
+                            it.copy(pendingMcpToolCalls = (it.pendingMcpToolCalls + newPendingMutating).take(8))
+                        }
+                    }
+
+                    if (readTasks.isEmpty()) {
+                        finalReplyText = cleanMcpDirectives(hopReply)
+                        break
+                    }
+
+                    _streamingReplyFlow.value = "Running ${readTasks.size} read-only MCP tool(s)..."
+                    val readResults = coroutineScope {
+                        readTasks.map { (comp, tool, argsJson) ->
+                            async {
+                                val res = executor!!.invoke(comp, tool, argsJson)
+                                Triple(comp, tool, res)
+                            }
+                        }.awaitAll()
+                    }
+                    val readOutputs = mutableListOf<String>()
+                    readResults.forEach { (comp, tool, res) ->
+                        accumulatedToolNotes.add("• ${comp.name}/${tool.name} (${if (res.success) "OK" else "ERR"}, ${res.latencyMs}ms)")
+                        readOutputs.add("Tool `${comp.name}/${tool.name}` (${if (res.success) "OK" else "ERR"}):\n${res.outputJson.take(1800)}")
+                    }
+
+                    hop++
+                    currentImage = null
+                    currentPrompt = buildString {
+                        appendLine("User request: $promptToSend")
+                        appendLine("\nLive MCP Tool Observations (hop $hop):")
+                        readOutputs.forEach { appendLine(it) }
+                        appendLine("\nUse these live tool results to answer accurately. Do NOT repeat identical [[MCP_CALL:...]] invocations.")
+                    }
+                }
+
+                if (accumulatedToolNotes.isNotEmpty() && finalReplyText.isNotBlank()) {
+                    finalReplyText = "$finalReplyText\n\n---\nMCP Tools Used:\n${accumulatedToolNotes.joinToString("\n")}"
+                }
 
                 val elapsed = System.currentTimeMillis() - startedMs
-                val estTokens = (promptToSend.length + replyText.length) / 4L
-                providerKeyStore.recordUsage(usedProvider, elapsed, estTokens, replyText.isBlank())
+                val estTokens = (promptToSend.length + finalReplyText.length) / 4L
+                providerKeyStore.recordUsage(usedProvider, elapsed, estTokens, finalReplyText.isBlank())
 
-                if (replyText.isNotBlank()) {
-                    val allCitations = (ragCitations + webCitations).distinct().take(12)
-                    val citationKey = replyText.trim().take(48)
+                _streamingReplyFlow.value = ""
+                if (finalReplyText.isNotBlank()) {
+                    val allCitations = (ragCitations + webCitationsAccum).distinct().take(12)
+                    val citationKey = finalReplyText.trim().take(48)
                     val effectiveLabel = if (usedProvider != provider) {
                         "$agentDisplay · ${usedProvider.displayName} (fallback)"
                     } else providerLabel
-                    repository.addChatMessage("model", replyText, agentId, effectiveLabel, 0)
+                    repository.addChatMessage("model", finalReplyText, encodedAgentId, effectiveLabel, 0)
                         .onFailure { err ->
                             _uiState.update { it.copy(statusBanner = "Reply received, save failed: ${err.message}") }
                         }
@@ -609,6 +1023,7 @@ class OmniChatViewModel(
                     }
                 }
             } catch (e: TimeoutCancellationException) {
+                _streamingReplyFlow.value = ""
                 providerKeyStore.recordUsage(usedProvider, System.currentTimeMillis() - startedMs, 0L, true)
                 Log.e(OMNI_VM_TAG, "Chat timed out after fallback", e)
                 _uiState.update {
@@ -620,8 +1035,10 @@ class OmniChatViewModel(
                     )
                 }
             } catch (e: CancellationException) {
+                _streamingReplyFlow.value = ""
                 throw e
             } catch (e: Exception) {
+                _streamingReplyFlow.value = ""
                 providerKeyStore.recordUsage(usedProvider, System.currentTimeMillis() - startedMs, 0L, true)
                 Log.e(OMNI_VM_TAG, "Chat request failed (${usedProvider.displayName})", e)
                 _uiState.update {
@@ -645,7 +1062,9 @@ class OmniChatViewModel(
         prompt: String,
         image: Bitmap?,
         allowFallback: Boolean,
-        onUsedProvider: (AiProvider) -> Unit
+        extraSystemAppendix: String = "",
+        onUsedProvider: (AiProvider) -> Unit,
+        streamToUi: Boolean = true
     ): Pair<String, List<String>> {
         val candidates = if (allowFallback) {
             listOf(primary) + AiProvider.entries.filter {
@@ -657,6 +1076,16 @@ class OmniChatViewModel(
         for (candidate in candidates) {
             onUsedProvider(candidate)
             val model = if (candidate == primary) primaryModel else providerKeyStore.loadSelectedModel(candidate)
+            var lastEmitMs = 0L
+            val throttledChunkEmit: (String) -> Unit = { accumulated ->
+                if (streamToUi) {
+                    val now = System.currentTimeMillis()
+                    if (now - lastEmitMs >= 55L) {
+                        lastEmitMs = now
+                        _streamingReplyFlow.value = accumulated
+                    }
+                }
+            }
             try {
                 if (candidate == AiProvider.GEMINI) {
                     val text = aiService.streamChatTurn(
@@ -666,11 +1095,13 @@ class OmniChatViewModel(
                         ragContext = ragContext,
                         attachedImage = image,
                         preferredModel = model,
-                        onChunk = { accumulated -> _uiState.update { it.copy(streamingReplyText = accumulated) } }
+                        extraSystemAppendix = extraSystemAppendix,
+                        onChunk = throttledChunkEmit
                     )
+                    if (streamToUi) _streamingReplyFlow.value = text
                     return text to emptyList()
                 } else {
-                    val baseSystem = buildSystemPrompt(agent, ragContext)
+                    val baseSystem = buildSystemPrompt(agent, ragContext, extraSystemAppendix)
                     val apiKey = providerKeyStore.loadApiKey(candidate)
                     val res = multiProviderClient.streamChat(
                         provider = candidate,
@@ -680,8 +1111,9 @@ class OmniChatViewModel(
                         history = history,
                         userMessage = prompt,
                         attachedImage = image,
-                        onChunk = { accumulated -> _uiState.update { it.copy(streamingReplyText = accumulated) } }
+                        onChunk = throttledChunkEmit
                     ).getOrThrow()
+                    if (streamToUi) _streamingReplyFlow.value = res.text
                     return res.text to res.citations
                 }
             } catch (ce: CancellationException) {
@@ -697,21 +1129,69 @@ class OmniChatViewModel(
         throw lastError ?: IllegalStateException("No AI provider responded.")
     }
 
-    private fun buildSystemPrompt(activeAgent: AgentPersona?, ragContext: String): String {
+    private fun buildSystemPrompt(
+        activeAgent: AgentPersona?,
+        ragContext: String,
+        extraAppendix: String = ""
+    ): String {
         val basePersona = activeAgent?.let {
             "You are ${it.name} (${it.role}). Department: ${it.departmentCode}. Clearance: ${it.securityClearance}. " +
                 "Toolset focus: ${it.toolset.joinToString(", ").ifBlank { "general" }}.\n${it.systemPrompt}"
         } ?: "You are OmniChat Copilot inside Android Automation - AI Studio, a stark high-contrast governance & orchestration command center. Give crisp, actionable answers."
 
-        return if (ragContext.isNotBlank()) {
-            "$basePersona\n\nRelevant Notes Vault & Knowledge Graph context (ground your answer in these when applicable):\n$ragContext"
-        } else {
-            basePersona
+        return buildString {
+            append(basePersona)
+            if (ragContext.isNotBlank()) {
+                append("\n\nRelevant Notes Vault & Knowledge Graph context (ground your answer in these when applicable):\n")
+                append(ragContext)
+            }
+            if (extraAppendix.isNotBlank()) {
+                append("\n\n")
+                append(extraAppendix)
+            }
         }
     }
 
+    private fun buildSystemAppendix(state: OmniChatUiState): String = buildString {
+        val summary = state.threadSummaries[state.activeThreadId].orEmpty()
+        if (summary.isNotBlank()) {
+            appendLine("Compacted Thread Memory:")
+            appendLine(summary)
+        }
+        if (state.mcpToolCallingEnabled) {
+            val enabledComps = mcpComponentsProvider().filter { it.enabled && it.endpointUrl.isNotBlank() && it.tools.isNotEmpty() }
+            if (enabledComps.isNotEmpty()) {
+                appendLine("\nAvailable Live MCP Tools (to call one, output on its own line `[[MCP_CALL: componentId/toolName | {\"key\":\"val\"}]]`):")
+                enabledComps.take(6).forEach { comp ->
+                    comp.tools.take(12).forEach { t ->
+                        val access = if (t.isReadOnly) "READ-ONLY auto" else "REQUIRES-APPROVAL"
+                        appendLine("- ${comp.id}/${t.name} [$access]: ${t.description.take(100)}")
+                    }
+                }
+            }
+        }
+    }.trim()
+
+    private data class ParsedMcpDirective(val componentId: String, val toolName: String, val argsJson: String)
+
+    private fun parseMcpDirectives(text: String): List<ParsedMcpDirective> =
+        MCP_CALL_REGEX.findAll(text).map { m ->
+            ParsedMcpDirective(
+                componentId = m.groupValues[1].trim(),
+                toolName = m.groupValues[2].trim(),
+                argsJson = m.groupValues[3].trim().ifBlank { "{}" }
+            )
+        }.take(4).toList()
+
+    private fun cleanMcpDirectives(text: String): String =
+        text.replace(MCP_CALL_REGEX, "").trim()
+
+    private fun encodeThreadAgentId(threadId: String, rawAgentId: String): String =
+        if (threadId == "thread_main" || threadId.isBlank()) rawAgentId.take(128)
+        else "${threadId}::${rawAgentId}".take(128)
+
     fun clearChatHistory() {
-        val ids = _uiState.value.chatMessages.map { it.id }.filter { it.isNotBlank() }
+        val ids = _uiState.value.visibleThreadMessages.map { it.id }.filter { it.isNotBlank() }
         if (ids.isEmpty()) return
         viewModelScope.launch {
             repository.clearChatHistory(ids)
@@ -719,7 +1199,7 @@ class OmniChatViewModel(
                     _uiState.update {
                         it.copy(
                             citationsByMessageKey = emptyMap(),
-                            statusBanner = "Chat history cleared."
+                            statusBanner = "Cleared active thread history."
                         )
                     }
                 }
@@ -733,6 +1213,10 @@ class OmniChatViewModel(
     ): Pair<String, List<String>> {
         val result = SemanticRagEngine.retrieve(query, state.notes, state.graphNodes)
         return result.contextText to result.citations
+    }
+
+    companion object {
+        private val MCP_CALL_REGEX = Regex("""\[\[MCP_CALL:\s*([^/\s|]+)/([^\s|]+)\s*\|\s*(\{.*?\})\s*]]""", RegexOption.DOT_MATCHES_ALL)
     }
 
     // --- Notes Vault ---
@@ -836,7 +1320,17 @@ class OmniChatViewModel(
                 "Architect Synthesizer",
                 "Knowledge Graph & Runbooks",
                 "Distill technical specs into structured entities, relationships, and crisp operational runbook summaries."
-            ) to listOf("graph", "vault", "compress")
+            ) to listOf("graph", "vault", "compress"),
+            Triple(
+                "AppSec SAST Reviewer",
+                "SAST, Secrets & Supply-Chain CVE Triage",
+                "Triage Semgrep SARIF, Gitleaks findings, and OSV CVEs by exploitability. Propose minimal exact-match patches without auto-approving writes."
+            ) to listOf("semgrep", "gitleaks", "osv", "diff"),
+            Triple(
+                "Blue Team SOC Analyst",
+                "Host Telemetry, SIEM & IOC Enrichment",
+                "Correlate OSQuery sockets, Wazuh alerts, Sigma rules, and Tailscale ACLs. Use read-only tools first and require human confirmation for containment."
+            ) to listOf("osquery", "wazuh", "sigma", "threat-intel")
         )
         viewModelScope.launch {
             var created = 0

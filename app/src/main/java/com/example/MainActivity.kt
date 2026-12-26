@@ -1,11 +1,15 @@
 package com.example
 
+import android.content.Intent
+import android.nfc.NfcAdapter
+import android.nfc.NfcManager
 import android.os.Bundle
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -19,6 +23,8 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.data.OmniChatRepository
 import com.example.data.configureAppCheck
+import com.example.domain.NfcAutomationHelper
+import com.example.model.NfcTagEvent
 import com.example.ui.CommandCenterScreen
 import com.example.ui.CommandCenterViewModel
 import com.example.ui.OmniChatViewModel
@@ -32,6 +38,9 @@ import com.google.firebase.auth.auth
  * Uses FragmentActivity so BiometricPrompt works cleanly across Android versions.
  */
 class MainActivity : FragmentActivity() {
+
+    private val pendingIntentNfcTag = mutableStateOf<NfcTagEvent?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
@@ -41,13 +50,54 @@ class MainActivity : FragmentActivity() {
 
         // Configure Firebase App Check with launch intent BEFORE UI, ViewModels, or Firebase calls
         configureAppCheck(this, intent)
+        pendingIntentNfcTag.value = NfcAutomationHelper.fromIntent(intent)
 
         setContent {
             val commandViewModel: CommandCenterViewModel = viewModel()
             val commandState by commandViewModel.uiState.collectAsStateWithLifecycle()
+
+            val intentTag by pendingIntentNfcTag
+            LaunchedEffect(intentTag) {
+                intentTag?.let { ev ->
+                    commandViewModel.handleNfcTagEvent(ev)
+                    pendingIntentNfcTag.value = null
+                }
+            }
+
+            val readerActive = commandState.hardwareSnapshot.nfc.readerModeActive
+            DisposableEffect(readerActive) {
+                val nfcAdapter = runCatching { getSystemService(NfcManager::class.java)?.defaultAdapter }.getOrNull()
+                if (readerActive && nfcAdapter != null && nfcAdapter.isEnabled) {
+                    val flags = NfcAdapter.FLAG_READER_NFC_A or
+                        NfcAdapter.FLAG_READER_NFC_B or
+                        NfcAdapter.FLAG_READER_NFC_F or
+                        NfcAdapter.FLAG_READER_NFC_V
+                    val callback = NfcAdapter.ReaderCallback { tag ->
+                        val event = NfcAutomationHelper.fromTag(tag)
+                        runOnUiThread {
+                            commandViewModel.handleNfcTagEvent(event)
+                        }
+                    }
+                    runCatching { nfcAdapter.enableReaderMode(this@MainActivity, callback, flags, null) }
+                    onDispose {
+                        runCatching { nfcAdapter.disableReaderMode(this@MainActivity) }
+                    }
+                } else {
+                    onDispose {}
+                }
+            }
+
             AndroidAutomationTheme(variation = commandState.visualVariation) {
                 AppAuthGate(commandViewModel = commandViewModel)
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        NfcAutomationHelper.fromIntent(intent)?.let { ev ->
+            pendingIntentNfcTag.value = ev
         }
     }
 }

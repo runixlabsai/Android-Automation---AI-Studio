@@ -4,7 +4,8 @@ enum class DevSystemCategory(val wireValue: String, val label: String) {
     CLI_AGENT("cli_agent", "CLI Agents"),
     WEB_IDE("web_ide", "Web IDEs"),
     REMOTE_DESKTOP_IDE("remote_ide", "Remote / Desktop"),
-    DEPLOY_CLOUD("deploy_cloud", "Cloud & Deploy");
+    DEPLOY_CLOUD("deploy_cloud", "Cloud & Deploy"),
+    SEC_AUDIT("sec_audit", "SecOps CLI");
 
     companion object {
         fun fromWire(value: String?): DevSystemCategory =
@@ -240,6 +241,103 @@ object DevSystemBuiltIns {
             commandTemplate = "flyctl {prompt}",
             healthCheckCmd = "flyctl version",
             tags = listOf("deploy", "cloud"),
+            builtIn = true
+        ),
+        // Defensive SecOps & AppSec Audit CLIs (Approval-Gated)
+        DevSystemPreset(
+            id = "sec_cli_semgrep",
+            name = "Semgrep SAST CLI",
+            vendor = "Semgrep",
+            category = DevSystemCategory.SEC_AUDIT,
+            description = "Static security code scanner producing SARIF/JSON findings across 30+ languages.",
+            launchUrl = "https://semgrep.dev/docs/",
+            commandTemplate = "semgrep scan --config auto --json {prompt}",
+            healthCheckCmd = "semgrep --version",
+            tags = listOf("secops", "sast", "appsec"),
+            builtIn = true
+        ),
+        DevSystemPreset(
+            id = "sec_cli_trivy",
+            name = "Trivy Security Scanner",
+            vendor = "Aqua Security",
+            category = DevSystemCategory.SEC_AUDIT,
+            description = "Scan filesystems, containers, and IaC configs for CVEs, secrets, and misconfigurations.",
+            launchUrl = "https://trivy.dev/latest/docs/",
+            commandTemplate = "trivy fs --scanners vuln,misconfig,secret {prompt}",
+            healthCheckCmd = "trivy --version",
+            tags = listOf("secops", "sbom", "cve"),
+            builtIn = true
+        ),
+        DevSystemPreset(
+            id = "sec_cli_gitleaks",
+            name = "Gitleaks Secret Scanner",
+            vendor = "Gitleaks",
+            category = DevSystemCategory.SEC_AUDIT,
+            description = "Detect hardcoded API keys, tokens, and private keys before committing.",
+            launchUrl = "https://github.com/gitleaks/gitleaks",
+            commandTemplate = "gitleaks detect --source {prompt} --no-banner",
+            healthCheckCmd = "gitleaks version",
+            tags = listOf("secops", "secrets", "git"),
+            builtIn = true
+        ),
+        DevSystemPreset(
+            id = "sec_cli_osv",
+            name = "OSV-Scanner CLI",
+            vendor = "Google Open Source Security",
+            category = DevSystemCategory.SEC_AUDIT,
+            description = "Match dependency lockfiles against the OSV vulnerability database.",
+            launchUrl = "https://google.github.io/osv-scanner/",
+            commandTemplate = "osv-scanner scan source -r {prompt}",
+            healthCheckCmd = "osv-scanner --version",
+            tags = listOf("secops", "cve", "supply-chain"),
+            builtIn = true
+        ),
+        DevSystemPreset(
+            id = "sec_cli_checkov",
+            name = "Checkov IaC Auditor",
+            vendor = "Bridgecrew",
+            category = DevSystemCategory.SEC_AUDIT,
+            description = "Static IaC policy audit for Terraform, Dockerfiles, and Kubernetes YAML.",
+            launchUrl = "https://www.checkov.io/",
+            commandTemplate = "checkov -d {prompt} --compact",
+            healthCheckCmd = "checkov --version",
+            tags = listOf("secops", "iac", "cspm"),
+            builtIn = true
+        ),
+        DevSystemPreset(
+            id = "sec_cli_kubescape",
+            name = "Kubescape K8s CLI",
+            vendor = "ARMO / CNCF",
+            category = DevSystemCategory.SEC_AUDIT,
+            description = "Audit Kubernetes clusters and manifests against NSA/MITRE/CIS hardening baselines.",
+            launchUrl = "https://kubescape.io/docs/",
+            commandTemplate = "kubescape scan framework nsa {prompt}",
+            healthCheckCmd = "kubescape version",
+            tags = listOf("secops", "kubernetes", "rbac"),
+            builtIn = true
+        ),
+        DevSystemPreset(
+            id = "sec_cli_testssl",
+            name = "testssl.sh TLS Auditor",
+            vendor = "Open Source",
+            category = DevSystemCategory.SEC_AUDIT,
+            description = "Audit authorized TLS endpoints for protocol versions, weak ciphers, and certificate chain expiry.",
+            launchUrl = "https://testssl.sh/",
+            commandTemplate = "testssl.sh --severity HIGH {prompt}",
+            healthCheckCmd = "testssl.sh --version",
+            tags = listOf("secops", "tls", "cert"),
+            builtIn = true
+        ),
+        DevSystemPreset(
+            id = "sec_cli_lynis",
+            name = "Lynis Host Hardening",
+            vendor = "CISOfy",
+            category = DevSystemCategory.SEC_AUDIT,
+            description = "System hardening audit yielding actionable CIS configuration suggestions.",
+            launchUrl = "https://cisofy.com/lynis/",
+            commandTemplate = "lynis audit system --quick",
+            healthCheckCmd = "lynis show version",
+            tags = listOf("secops", "cis", "hardening"),
             builtIn = true
         )
     )

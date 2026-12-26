@@ -47,13 +47,30 @@ class GovernanceMonitorWorker(
         val pendingCount = pendingResult.getOrNull()?.size
         val hostLabel = cfg.host.ifBlank { "Tailscale" }
 
+        // Check backup staleness & saved baseline drift on active host
+        val backupStore = com.example.data.BackupAutomationStore(applicationContext)
+        val enabledTargets = backupStore.loadTargets().filter { it.enabled }
+        val staleBackup = enabledTargets.isNotEmpty() && backupStore.loadHistory().firstOrNull()?.let { latest ->
+            !latest.success
+        } ?: true
+
+        var driftCount = 0
+        val baselines = store.loadBaselines()
+        baselines["git-status"]?.let { base ->
+            val currentDiag = client.runDiagnostic(cfg, com.example.model.AllowlistedCommand.GIT_STATUS).getOrNull()
+            if (currentDiag != null && currentDiag.stdout != base.stdoutSnapshot) {
+                driftCount++
+            }
+        }
+
         // Save lightweight widget summary
         val prefs = applicationContext.getSharedPreferences(WIDGET_PREFS, Context.MODE_PRIVATE)
-        val summary = if (pendingCount != null) {
-            "$hostLabel · $pendingCount pending"
-        } else {
-            "$hostLabel · Unreachable"
-        }
+        val statusSuffix = buildList {
+            if (driftCount > 0) add("Drift:$driftCount")
+            if (staleBackup) add("BackupDue")
+        }.joinToString(" · ")
+        val baseSummary = if (pendingCount != null) "$hostLabel · $pendingCount pending" else "$hostLabel · Unreachable"
+        val summary = if (statusSuffix.isNotBlank()) "$baseSummary · $statusSuffix" else baseSummary
         prefs.edit().putString(KEY_WIDGET_SUMMARY, summary).apply()
         CommandCenterWidgetProvider.refreshAllWidgets(applicationContext)
 
@@ -61,6 +78,11 @@ class GovernanceMonitorWorker(
             postAlert(
                 title = "Approval Required ($pendingCount)",
                 body = "$hostLabel has $pendingCount terminal request(s) waiting for local review."
+            )
+        } else if (driftCount > 0) {
+            postAlert(
+                title = "Posture Drift Detected",
+                body = "$hostLabel `status` output drifted from saved baseline."
             )
         } else if (pendingResult.isFailure) {
             postAlert(

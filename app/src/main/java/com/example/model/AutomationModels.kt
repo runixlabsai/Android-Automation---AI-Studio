@@ -17,7 +17,9 @@ enum class WorkflowStepKind(val wireValue: String, val label: String) {
     AI_ANALYZE("ai_analyze", "AI Analysis"),
     EXTRACT_GRAPH("extract_graph", "Extract to Graph"),
     QUEUE_APPROVAL("queue_approval", "Queue Command"),
-    MCP_TOOL("mcp_tool", "Invoke MCP Tool");
+    MCP_TOOL("mcp_tool", "Invoke MCP Tool"),
+    RUN_BACKUP("run_backup", "Run Backups"),
+    APPLY_PATCH_PREVIEW("patch_preview", "Stage to Patcher");
 
     companion object {
         fun fromWire(value: String?): WorkflowStepKind =
@@ -25,11 +27,25 @@ enum class WorkflowStepKind(val wireValue: String, val label: String) {
     }
 }
 
+enum class WorkflowCondition(val wireValue: String, val label: String) {
+    ALWAYS("always", "Always"),
+    ON_NON_EMPTY("on_non_empty", "If prev output"),
+    ON_ERROR_OR_NON_ZERO("on_error", "If error/non-zero"),
+    ON_PATTERN_MATCH("on_match", "If text matches");
+
+    companion object {
+        fun fromWire(value: String?): WorkflowCondition =
+            entries.firstOrNull { it.wireValue.equals(value, ignoreCase = true) } ?: ALWAYS
+    }
+}
+
 data class WorkflowStep(
     val id: String,
     val kind: WorkflowStepKind,
     val label: String,
-    val parameter: String = ""
+    val parameter: String = "",
+    val condition: WorkflowCondition = WorkflowCondition.ALWAYS,
+    val matchPattern: String = ""
 )
 
 data class WorkflowPlaybook(
@@ -95,6 +111,30 @@ object DefaultPlaybooks {
                 WorkflowStep("s2", WorkflowStepKind.PII_SCRUB, "Scrub PII"),
                 WorkflowStep("s3", WorkflowStepKind.AI_ANALYZE, "Review Diff", "Highlight potential bugs or security issues in this diff."),
                 WorkflowStep("s4", WorkflowStepKind.QUEUE_APPROVAL, "Queue Status Check", "git status --short --branch")
+            )
+        ),
+        WorkflowPlaybook(
+            id = "pb_appsec_audit",
+            name = "AppSec PR & Secret Audit",
+            description = "Run git-diff, scrub PII, scan diff for secrets via MCP, review CWE risks with AI, and map entities to Graph.",
+            steps = listOf(
+                WorkflowStep("s1", WorkflowStepKind.DIAGNOSTIC, "Capture Git Diff", "git-diff"),
+                WorkflowStep("s2", WorkflowStepKind.PII_SCRUB, "Scrub PII"),
+                WorkflowStep("s3", WorkflowStepKind.MCP_TOOL, "Gitleaks Diff Secret Scan", "scan_diff_secrets", WorkflowCondition.ON_NON_EMPTY),
+                WorkflowStep("s4", WorkflowStepKind.AI_ANALYZE, "AppSec CWE Triage", "Identify OWASP/CWE risks, secret leaks, and suggest Exact-Match patches."),
+                WorkflowStep("s5", WorkflowStepKind.EXTRACT_GRAPH, "Map Findings to Graph")
+            )
+        ),
+        WorkflowPlaybook(
+            id = "pb_secops_triage",
+            name = "SecOps Host & Socket Audit",
+            description = "Verify Server Commander status, queue listening sockets check, run Blue Team AI triage, and snapshot encrypted backup.",
+            steps = listOf(
+                WorkflowStep("s1", WorkflowStepKind.MCP_TOOL, "Host Runtime Status", "builtin_server_commander/status"),
+                WorkflowStep("s2", WorkflowStepKind.QUEUE_APPROVAL, "Queue Listening Sockets Audit", "ss -tulpn"),
+                WorkflowStep("s3", WorkflowStepKind.PII_SCRUB, "Scrub PII"),
+                WorkflowStep("s4", WorkflowStepKind.AI_ANALYZE, "Blue Team Risk Review", "Flag unexpected listening ports or tailnet exposure and suggest safe hardening."),
+                WorkflowStep("s5", WorkflowStepKind.RUN_BACKUP, "Snapshot Vault & Audit Log")
             )
         )
     )

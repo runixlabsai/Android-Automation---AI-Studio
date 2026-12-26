@@ -5,23 +5,27 @@ import com.example.domain.TailscaleSecurity
 import com.example.model.AiProvider
 import com.example.model.ChatMessage
 import com.example.model.ProviderChatResult
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlin.math.max
+import kotlin.math.roundToInt
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
 import java.io.InputStreamReader
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.Base64
 
 /**
- * Pure HTTPS client (zero extra dependencies) for non-Gemini AI providers:
+ * Pooled HTTPS client backed by OkHttp for non-Gemini AI providers:
  * Grok (xAI), ChatGPT (OpenAI), Claude (Anthropic), Perplexity, and DeepSeek.
  *
  * Supports real SSE token streaming, non-streaming Arena calls, Perplexity citations,
- * vision attachments, and lightweight API key health checks.
+ * vision attachments, bounded retries on rate-limits, and lightweight API key health checks.
  */
 class MultiProviderAiClient {
 
@@ -35,7 +39,7 @@ class MultiProviderAiClient {
         attachedImage: Bitmap? = null,
         onChunk: (String) -> Unit
     ): Result<ProviderChatResult> = withContext(Dispatchers.IO) {
-        runCatching {
+        runSuspendCatching {
             require(provider != AiProvider.GEMINI) { "Gemini routes through Firebase AI Logic." }
             require(apiKey.isNotBlank()) { "API key missing for ${provider.displayName}. Open Providers to add your key." }
             if (provider == AiProvider.CLAUDE) {
@@ -63,7 +67,7 @@ class MultiProviderAiClient {
         model: String,
         apiKey: String
     ): Result<String> = withContext(Dispatchers.IO) {
-        runCatching {
+        runSuspendCatching {
             require(provider != AiProvider.GEMINI) { "Gemini requires no API key." }
             require(apiKey.trim().length >= 12) { "Key looks too short." }
             val start = System.currentTimeMillis()
@@ -80,6 +84,15 @@ class MultiProviderAiClient {
             "OK · ${res.modelUsed} (${elapsed}ms)"
         }
     }
+
+    private inline fun <T> runSuspendCatching(block: () -> T): Result<T> =
+        try {
+            Result.success(block())
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
 
     private fun streamOpenAiCompatible(
         provider: AiProvider,
@@ -260,19 +273,22 @@ class MultiProviderAiClient {
         body: String,
         onEvent: (payload: String, isFullJson: Boolean) -> Unit
     ) {
-        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            instanceFollowRedirects = false
-            connectTimeout = 15_000
-            readTimeout = 60_000
-            doOutput = true
-            headers.forEach { (k, v) -> setRequestProperty(k, v) }
-        }
-        try {
-            conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-            val code = conn.responseCode
+        val req = Request.Builder()
+            .url(urlStr)
+            .post(body.toRequestBody(JSON_MEDIA_TYPE))
+            .apply { headers.forEach { (k, v) -> header(k, v) } }
+            .build()
+
+        HttpClientPool.executeWithRetry(
+            client = aiHttpClient,
+            request = req,
+            maxRetries = 2,
+            allowRetryOnPost = true
+        ) { resp ->
+            val code = resp.code
+            val respBody = resp.body
             if (code !in 200..299) {
-                val raw = conn.errorStream?.use {
+                val raw = respBody?.byteStream()?.use {
                     TailscaleSecurity.readBoundedBytes(it, MAX_RESPONSE_BYTES).toString(Charsets.UTF_8)
                 }.orEmpty()
                 val parsedErr = runCatching {
@@ -284,13 +300,14 @@ class MultiProviderAiClient {
                 error("HTTP $code: ${parsedErr ?: raw.take(240).ifBlank { "Request failed" }}")
             }
 
-            val contentType = conn.contentType.orEmpty().lowercase()
+            val contentType = resp.header("Content-Type").orEmpty().lowercase()
+            val input = respBody?.byteStream() ?: return@executeWithRetry
             if (contentType.contains("text/event-stream")) {
                 var totalBytes = 0L
-                BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
+                BufferedReader(InputStreamReader(input, Charsets.UTF_8)).use { reader ->
                     while (true) {
                         val line = reader.readLine() ?: break
-                        totalBytes += line.length
+                        totalBytes += line.toByteArray(Charsets.UTF_8).size + 1
                         require(totalBytes <= MAX_RESPONSE_BYTES) { "Stream exceeded 1 MB safety ceiling." }
                         if (line.startsWith("data:")) {
                             val data = line.removePrefix("data:").trim()
@@ -300,23 +317,38 @@ class MultiProviderAiClient {
                     }
                 }
             } else {
-                val raw = conn.inputStream.use {
+                val raw = input.use {
                     TailscaleSecurity.readBoundedBytes(it, MAX_RESPONSE_BYTES).toString(Charsets.UTF_8)
                 }
                 onEvent(raw, true)
             }
-        } finally {
-            conn.disconnect()
         }
     }
 
     private fun encodeJpegBase64(bitmap: Bitmap): String {
-        val out = ByteArrayOutputStream()
-        bitmap.compress(Bitmap.CompressFormat.JPEG, 78, out)
-        return Base64.getEncoder().encodeToString(out.toByteArray())
+        val scaled = scaleBitmapIfNeeded(bitmap, MAX_VISION_DIMENSION)
+        return try {
+            val out = ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.JPEG, 78, out)
+            Base64.getEncoder().encodeToString(out.toByteArray())
+        } finally {
+            if (scaled !== bitmap) scaled.recycle()
+        }
     }
 
     companion object {
         private const val MAX_RESPONSE_BYTES = 1_048_576L
+        internal const val MAX_VISION_DIMENSION = 1536
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private val aiHttpClient by lazy { HttpClientPool.clientWithTimeouts(15_000L, 60_000L) }
+
+        internal fun scaleBitmapIfNeeded(bitmap: Bitmap, maxDimension: Int = MAX_VISION_DIMENSION): Bitmap {
+            val largest = max(bitmap.width, bitmap.height)
+            if (largest <= maxDimension || largest <= 0) return bitmap
+            val scale = maxDimension.toFloat() / largest.toFloat()
+            val targetW = (bitmap.width * scale).roundToInt().coerceAtLeast(1)
+            val targetH = (bitmap.height * scale).roundToInt().coerceAtLeast(1)
+            return Bitmap.createScaledBitmap(bitmap, targetW, targetH, true)
+        }
     }
 }

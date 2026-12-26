@@ -30,6 +30,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -43,11 +44,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.BookmarkAdd
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Mic
+import androidx.compose.material.icons.outlined.VerifiedUser
+import androidx.compose.material3.Switch
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
 import com.example.R
+import com.example.domain.AuditChainStatus
 import com.example.domain.BiometricGate
 import com.example.domain.PiiMasker
 import com.example.domain.TailscaleSecurity
@@ -60,6 +67,8 @@ import com.example.ui.components.CommandCardSurface
 import com.example.ui.components.StatusBadgePill
 import com.example.ui.components.StepHeader
 import com.example.ui.theme.CommandColors
+
+private val ANSI_ESCAPE_REGEX = Regex("""\u001B\[[0-9;]*[A-Za-z]""")
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -76,11 +85,19 @@ fun JobsAndApprovalSection(
     sessionInputDraft: String,
     sessionStatus: String,
     sessionOutputBuffer: String,
+    sessionStreaming: Boolean = false,
+    sessionStreamTransport: String = "Idle",
+    auditChainStatus: AuditChainStatus? = null,
+    signingKeyFingerprint: String = "",
+    onGetSigningPublicKeyPem: () -> String = { "" },
+    onRegisterSigningKey: (() -> Unit)? = null,
     piiMaskEnabled: Boolean = true,
     macros: List<CommandMacro> = emptyList(),
     onAddMacro: (label: String, command: String, mode: String) -> Unit = { _, _, _ -> },
     onDeleteMacro: (String) -> Unit = {},
     onRunMacro: (CommandMacro) -> Unit = {},
+    onOpenScriptLibrary: (() -> Unit)? = null,
+    onOpenFleetFanOut: (() -> Unit)? = null,
     onNotify: (String) -> Unit = {},
     onCommandChange: (String) -> Unit,
     onModeChange: (String) -> Unit,
@@ -94,6 +111,10 @@ fun JobsAndApprovalSection(
     onSendSessionInput: () -> Unit,
     onRefreshSession: () -> Unit,
     onCloseSession: () -> Unit,
+    onToggleSessionStreaming: (Boolean) -> Unit = {},
+    onClearSessionBuffer: () -> Unit = {},
+    onExplainSessionOutput: ((String) -> Unit)? = null,
+    sessionBufferLineCount: Int = 0,
     modifier: Modifier = Modifier
 ) {
     val c = CommandColors
@@ -109,10 +130,43 @@ fun JobsAndApprovalSection(
     var macroLabelDraft by remember { mutableStateOf("") }
     var logFilterQuery by remember { mutableStateOf("") }
     var logUseRegex by remember { mutableStateOf(false) }
+    var sessionSearchQuery by remember { mutableStateOf("") }
+    var sessionUseRegex by remember { mutableStateOf(false) }
+
+    val voiceCmdLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        if (res.resultCode == android.app.Activity.RESULT_OK) {
+            val spoken = res.data?.getStringArrayListExtra(android.speech.RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
+            if (!spoken.isNullOrBlank()) {
+                val merged = if (commandDraft.isBlank()) spoken else "$commandDraft $spoken"
+                onCommandChange(merged)
+            }
+        }
+    }
+    val voiceMicPermissionLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            runCatching {
+                val intent = android.content.Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                    putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL, android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                    putExtra(android.speech.RecognizerIntent.EXTRA_PROMPT, "Speak command or query")
+                }
+                voiceCmdLauncher.launch(intent)
+            }.onFailure { onNotify("Speech recognizer unavailable on this device.") }
+        } else {
+            onNotify("Microphone permission denied.")
+        }
+    }
 
     val activeJobs = if (isLiveConnected) pendingJobs else localPreviewJobs
-    val previewHighRisk = commandDraft.isNotBlank() && TailscaleSecurity.isHighRiskCommand(commandDraft)
-    val previewAutoSafe = commandDraft.isNotBlank() && TailscaleSecurity.isAutomaticSafeCommand(commandDraft, commandMode)
+    val policyEval = remember(commandDraft) { com.example.domain.PolicyGuardrailEngine.evaluate(commandDraft) }
+    val previewHighRisk = commandDraft.isNotBlank() &&
+        (TailscaleSecurity.isHighRiskCommand(commandDraft) || policyEval.status == com.example.domain.PolicyStatus.RISK)
+    val previewAutoSafe = commandDraft.isNotBlank() &&
+        TailscaleSecurity.isAutomaticSafeCommand(commandDraft, commandMode) &&
+        policyEval.status == com.example.domain.PolicyStatus.PASS
     val cardAccent = when {
         previewHighRisk -> c.risk
         previewAutoSafe -> c.safe
@@ -159,10 +213,53 @@ fun JobsAndApprovalSection(
                 value = commandDraft,
                 onValueChange = onCommandChange,
                 label = { Text("Command (e.g. git status --short --branch)") },
+                trailingIcon = {
+                    IconButton(
+                        onClick = { voiceMicPermissionLauncher.launch(android.Manifest.permission.RECORD_AUDIO) },
+                        modifier = Modifier.testTag("terminal_voice_command_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Mic,
+                            contentDescription = "Voice to command",
+                            tint = c.accent,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                },
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("terminal_command_input")
             )
+            if (commandDraft.isNotBlank() && policyEval.findings.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (policyEval.status == com.example.domain.PolicyStatus.RISK) c.riskContainer else c.warnContainer)
+                        .border(
+                            1.dp,
+                            if (policyEval.status == com.example.domain.PolicyStatus.RISK) c.risk else c.warn,
+                            RoundedCornerShape(8.dp)
+                        )
+                        .padding(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = policyEval.summary,
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                        color = if (policyEval.status == com.example.domain.PolicyStatus.RISK) c.risk else c.warn,
+                        modifier = Modifier.testTag("policy_guardrail_summary")
+                    )
+                    policyEval.findings.take(3).forEach { f ->
+                        Text(
+                            text = "• ${f.ruleId}: ${f.title} — ${f.remediation}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = c.textPrimary
+                        )
+                    }
+                }
+            }
             Spacer(modifier = Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilterChip(
@@ -221,6 +318,30 @@ fun JobsAndApprovalSection(
                     Spacer(modifier = Modifier.size(4.dp))
                     Text("Save Macro", color = c.accent)
                 }
+                if (onOpenScriptLibrary != null) {
+                    OutlinedButton(
+                        onClick = onOpenScriptLibrary,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, c.warn),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("open_script_library_button")
+                    ) {
+                        Text("Scripts (42)", color = c.warn, fontWeight = FontWeight.Bold)
+                    }
+                }
+                if (onOpenFleetFanOut != null) {
+                    OutlinedButton(
+                        onClick = onOpenFleetFanOut,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, c.accent),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("open_fleet_fanout_button")
+                    ) {
+                        Text("Fleet Fan-Out", color = c.accent, fontWeight = FontWeight.Bold)
+                    }
+                }
                 OutlinedButton(
                     onClick = {
                         revokePhraseInput = ""
@@ -254,6 +375,7 @@ fun JobsAndApprovalSection(
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     macros.forEach { macro ->
+                        key(macro.id) {
                         FilterChip(
                             selected = commandDraft == macro.command,
                             onClick = { onRunMacro(macro) },
@@ -270,6 +392,7 @@ fun JobsAndApprovalSection(
                                 }
                             }
                         )
+                        }
                     }
                 }
             }
@@ -279,8 +402,47 @@ fun JobsAndApprovalSection(
             StepHeader(
                 stepNumber = "2",
                 title = "Approval queue (${activeJobs.size})",
-                subtitle = "Inspect every command before executing."
+                subtitle = if (signingKeyFingerprint.isNotBlank()) "Signed approvals · Key ${signingKeyFingerprint.take(14)}" else "Inspect every command before executing."
             )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.padding(top = 6.dp)
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        val pem = onGetSigningPublicKeyPem()
+                        if (pem.isNotBlank()) {
+                            clipboard.setText(AnnotatedString(pem))
+                            onNotify("Copied ECDSA P-256 public key (SPKI PEM) to clipboard.")
+                        } else {
+                            onNotify("Hardware Keystore ECDSA key unavailable on this environment.")
+                        }
+                    },
+                    border = BorderStroke(1.dp, c.border),
+                    modifier = Modifier.testTag("copy_signing_pubkey_button")
+                ) {
+                    Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
+                    Spacer(modifier = Modifier.size(4.dp))
+                    Text("Copy PubKey PEM", style = MaterialTheme.typography.labelSmall)
+                }
+                if (onRegisterSigningKey != null) {
+                    OutlinedButton(
+                        onClick = onRegisterSigningKey,
+                        enabled = isLiveConnected,
+                        border = BorderStroke(1.dp, if (isLiveConnected) c.accent else c.border),
+                        modifier = Modifier.testTag("register_signing_key_button")
+                    ) {
+                        Icon(Icons.Outlined.VerifiedUser, contentDescription = null, modifier = Modifier.size(15.dp), tint = if (isLiveConnected) c.accent else c.textMuted)
+                        Spacer(modifier = Modifier.size(4.dp))
+                        Text(
+                            "Trust Key on Host",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isLiveConnected) c.accent else c.textMuted
+                        )
+                    }
+                }
+            }
             Spacer(modifier = Modifier.height(10.dp))
             if (activeJobs.isEmpty()) {
                 Text(
@@ -291,6 +453,7 @@ fun JobsAndApprovalSection(
             } else {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     activeJobs.forEach { job ->
+                        key(job.id) {
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -362,6 +525,7 @@ fun JobsAndApprovalSection(
                                     }
                                 }
                             }
+                        }
                         }
                     }
                 }
@@ -436,34 +600,137 @@ fun JobsAndApprovalSection(
                     Text("Close", color = c.risk)
                 }
             }
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "Live Output Stream ($sessionStreamTransport)",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = c.textPrimary
+                )
+                Switch(
+                    checked = sessionStreaming,
+                    onCheckedChange = onToggleSessionStreaming,
+                    modifier = Modifier.testTag("session_live_stream_switch")
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                listOf("ls -la", "git status -sb", "pwd && uptime").forEach { quickCmd ->
+                    FilterChip(
+                        selected = false,
+                        onClick = { onSessionInputChange(quickCmd) },
+                        label = { Text(quickCmd) }
+                    )
+                }
+                if (sessionOutputBuffer.isNotBlank()) {
+                    FilterChip(
+                        selected = false,
+                        onClick = onClearSessionBuffer,
+                        label = { Text("Clear") }
+                    )
+                }
+            }
             if (sessionOutputBuffer.isNotBlank()) {
-                Spacer(modifier = Modifier.height(10.dp))
+                val cleanedLines = remember(sessionOutputBuffer) {
+                    sessionOutputBuffer.replace(ANSI_ESCAPE_REGEX, "").lines()
+                }
+                val (visibleLines, sessionRegexInvalid) = remember(cleanedLines, sessionSearchQuery, sessionUseRegex) {
+                    val q = sessionSearchQuery.trim()
+                    if (q.isEmpty()) {
+                        cleanedLines to false
+                    } else if (sessionUseRegex) {
+                        val rx = runCatching { Regex(q, RegexOption.IGNORE_CASE) }.getOrNull()
+                        if (rx == null) emptyList<String>() to true else cleanedLines.filter { rx.containsMatchIn(it) } to false
+                    } else {
+                        cleanedLines.filter { it.contains(q, ignoreCase = true) } to false
+                    }
+                }
+                val displayedOutput = remember(visibleLines) {
+                    visibleLines.takeLast(120).joinToString("\n").takeLast(4500)
+                }
+                val totalLineBadge = if (sessionBufferLineCount > 0) sessionBufferLineCount else cleanedLines.size
+                Spacer(modifier = Modifier.height(8.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "Session buffer",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = c.accent
-                    )
-                    IconButton(
-                        onClick = {
-                            val out = if (piiMaskEnabled) PiiMasker.mask(sessionOutputBuffer).maskedText else sessionOutputBuffer
-                            clipboard.setText(AnnotatedString(out))
-                            onNotify("Copied session buffer.")
+                        text = buildString {
+                            append(if (sessionStreaming) "Session buffer (LIVE)" else "Session buffer")
+                            append(" · ")
+                            if (sessionSearchQuery.isNotBlank()) {
+                                append("${visibleLines.size}/$totalLineBadge lines")
+                            } else {
+                                append("$totalLineBadge lines")
+                            }
                         },
-                        modifier = Modifier.testTag("copy_session_output_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.ContentCopy,
-                            contentDescription = "Copy session output",
-                            tint = c.accent,
-                            modifier = Modifier.size(18.dp)
-                        )
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (sessionStreaming) c.safe else c.accent
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (onExplainSessionOutput != null) {
+                            IconButton(
+                                onClick = {
+                                    val safeOut = if (piiMaskEnabled) PiiMasker.mask(displayedOutput).maskedText else displayedOutput
+                                    onExplainSessionOutput(safeOut.takeLast(1800))
+                                },
+                                modifier = Modifier.testTag("explain_session_ai_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.AutoAwesome,
+                                    contentDescription = "Explain terminal output with AI",
+                                    tint = c.accent,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                        IconButton(
+                            onClick = {
+                                val out = if (piiMaskEnabled) PiiMasker.mask(displayedOutput).maskedText else displayedOutput
+                                clipboard.setText(AnnotatedString(out))
+                                onNotify(if (sessionSearchQuery.isNotBlank()) "Copied filtered session output." else "Copied session buffer.")
+                            },
+                            modifier = Modifier.testTag("copy_session_output_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.ContentCopy,
+                                contentDescription = "Copy session output",
+                                tint = c.accent,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
                     }
                 }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = sessionSearchQuery,
+                        onValueChange = { sessionSearchQuery = it },
+                        label = { Text(if (sessionUseRegex) "Regex search buffer" else "Search buffer lines") },
+                        isError = sessionRegexInvalid,
+                        singleLine = true,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("session_output_search_input")
+                    )
+                    FilterChip(
+                        selected = sessionUseRegex,
+                        onClick = { sessionUseRegex = !sessionUseRegex },
+                        label = { Text("Regex") },
+                        modifier = Modifier.testTag("session_output_regex_chip")
+                    )
+                }
+                Spacer(modifier = Modifier.height(6.dp))
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -473,9 +740,9 @@ fun JobsAndApprovalSection(
                         .padding(10.dp)
                 ) {
                     Text(
-                        text = sessionOutputBuffer.takeLast(2000),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = c.textPrimary
+                        text = displayedOutput.ifBlank { if (sessionRegexInvalid) "Invalid regex pattern." else "No matching lines." },
+                        style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+                        color = if (sessionRegexInvalid) c.risk else c.textPrimary
                     )
                 }
             }
@@ -507,11 +774,25 @@ fun JobsAndApprovalSection(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = "Audit & server logs (${filteredAudit.size}/${filteredLogs.size})",
-                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                            color = c.textPrimary
-                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Audit & server logs (${filteredAudit.size}/${filteredLogs.size})",
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                color = c.textPrimary
+                            )
+                            auditChainStatus?.let { chain ->
+                                if (chain.entryCount > 0) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(Icons.Outlined.VerifiedUser, contentDescription = null, tint = c.safe, modifier = Modifier.size(14.dp))
+                                        Text(
+                                            text = "SHA-256 Chain #${chain.headHashShort}",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                            color = c.safe
+                                        )
+                                    }
+                                }
+                            }
+                        }
                         FilterChip(
                             selected = logUseRegex,
                             onClick = { logUseRegex = !logUseRegex },
@@ -528,13 +809,15 @@ fun JobsAndApprovalSection(
                             .fillMaxWidth()
                             .testTag("audit_log_filter_input")
                     )
-                    filteredAudit.take(12).forEach { entry ->
+                    filteredAudit.take(12).forEachIndexed { idx, entry ->
+                        key("${entry.time}_${entry.event}_$idx") {
                         Text(
                             text = "${entry.time.takeLast(9)} · ${entry.event} ${entry.summary}",
                             style = MaterialTheme.typography.labelSmall,
                             color = c.textSecondary,
                             modifier = Modifier.padding(vertical = 2.dp)
                         )
+                        }
                     }
                     if (filteredLogs.isNotEmpty()) {
                         Text(
@@ -542,13 +825,15 @@ fun JobsAndApprovalSection(
                             style = MaterialTheme.typography.labelMedium,
                             color = c.accent
                         )
-                        filteredLogs.take(12).forEach { log ->
+                        filteredLogs.take(12).forEachIndexed { idx, log ->
+                            key("${log.time}_$idx") {
                             Text(
                                 text = "${log.time.takeLast(9)} · ${log.message}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = c.textMuted,
                                 modifier = Modifier.padding(vertical = 1.dp)
                             )
+                            }
                         }
                     }
                 }

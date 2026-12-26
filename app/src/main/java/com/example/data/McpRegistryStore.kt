@@ -1,13 +1,16 @@
 package com.example.data
 
 import android.content.Context
+import com.example.model.CyberSecMcpTemplates
 import com.example.model.McpAuthType
 import com.example.model.McpBuiltIns
 import com.example.model.McpComponent
 import com.example.model.McpComponentType
 import com.example.model.McpToolDescriptor
+import com.example.model.ServerProfile
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.URI
 import java.util.UUID
 
 /**
@@ -21,7 +24,9 @@ class McpRegistryStore(context: Context) {
     fun loadComponents(activeServerUrl: String = ""): List<McpComponent> {
         val raw = prefs.getString(KEY_COMPONENTS, null)
         val builtIn = McpBuiltIns.createServerCommanderComponent(activeServerUrl)
-        if (raw.isNullOrBlank()) return listOf(builtIn)
+        if (raw.isNullOrBlank()) {
+            return listOf(builtIn) + CyberSecMcpTemplates.allDefaultComponents()
+        }
 
         val parsed = runCatching { deserializeComponents(raw) }.getOrDefault(emptyList())
         val hasBuiltIn = parsed.any { it.id == McpBuiltIns.SERVER_COMMANDER_ID }
@@ -56,6 +61,25 @@ class McpRegistryStore(context: Context) {
 
     fun clearAuthSecret(componentId: String) {
         prefs.edit().remove("secret_$componentId").apply()
+    }
+
+    /**
+     * Merges missing cybersecurity MCP presets into [existing] without overwriting customized endpoints,
+     * enabled flags, or Keystore secrets.
+     */
+    fun mergeSecOpsTemplates(
+        existing: List<McpComponent>,
+        selectedIds: Set<String>? = null
+    ): Pair<List<McpComponent>, Int> {
+        val existingIds = existing.map { it.id }.toSet()
+        val toAdd = CyberSecMcpTemplates.allDefaultComponents()
+            .filter { selectedIds == null || it.id in selectedIds }
+            .filterNot { it.id in existingIds }
+        val merged = existing + toAdd
+        if (toAdd.isNotEmpty()) {
+            saveComponents(merged)
+        }
+        return merged to toAdd.size
     }
 
     /**
@@ -132,11 +156,52 @@ class McpRegistryStore(context: Context) {
                         put("builtIn", c.builtIn)
                         put("healthStatus", c.healthStatus)
                         put("lastCheckedAt", c.lastCheckedAt)
+                        put("boundProfileId", c.boundProfileId)
                         put("tools", toolsArr)
                     }
                 )
             }
             return arr.toString()
+        }
+
+        fun resolveComponentEndpoint(
+            component: McpComponent,
+            activeServerBaseUrl: String,
+            profiles: List<ServerProfile>,
+            activeProfileId: String?
+        ): McpComponent {
+            val binding = component.boundProfileId.trim()
+            if (binding.isEmpty()) return component
+            val targetBase = when (binding) {
+                McpBuiltIns.PROFILE_BIND_ACTIVE -> {
+                    profiles.firstOrNull { it.id == activeProfileId }?.toServerConfig()?.baseUrl?.takeIf { it.isNotBlank() }
+                        ?: activeServerBaseUrl
+                }
+                else -> profiles.firstOrNull { it.id == binding }?.toServerConfig()?.baseUrl
+            }.orEmpty().trimEnd('/')
+            if (targetBase.isBlank()) return component
+
+            val existingPath = runCatching {
+                val raw = component.endpointUrl.trim()
+                if (raw.isBlank()) null else URI(raw).rawPath?.takeIf { it.isNotBlank() }
+            }.getOrNull()
+            val suffix = existingPath ?: "/mcp"
+            val resolvedUrl = "$targetBase$suffix"
+            return if (resolvedUrl == component.endpointUrl) component else {
+                component.copy(
+                    endpointUrl = resolvedUrl,
+                    healthStatus = if (component.healthStatus == "unconfigured") "configured" else component.healthStatus
+                )
+            }
+        }
+
+        fun resolveAllEndpoints(
+            components: List<McpComponent>,
+            activeServerBaseUrl: String,
+            profiles: List<ServerProfile>,
+            activeProfileId: String?
+        ): List<McpComponent> = components.map {
+            resolveComponentEndpoint(it, activeServerBaseUrl, profiles, activeProfileId)
         }
 
         fun deserializeComponents(jsonArrayStr: String): List<McpComponent> {
@@ -192,7 +257,11 @@ class McpRegistryStore(context: Context) {
                             builtIn = obj.optBoolean("builtIn", false),
                             healthStatus = obj.optString("healthStatus", "unknown"),
                             lastCheckedAt = obj.optString("lastCheckedAt", ""),
-                            tools = tools
+                            tools = tools,
+                            boundProfileId = obj.optString(
+                                "boundProfileId",
+                                if (id == McpBuiltIns.SERVER_COMMANDER_ID) McpBuiltIns.PROFILE_BIND_ACTIVE else ""
+                            )
                         )
                     )
                 }

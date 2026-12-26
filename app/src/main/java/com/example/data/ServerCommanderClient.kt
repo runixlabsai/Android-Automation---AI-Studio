@@ -1,5 +1,7 @@
 package com.example.data
 
+import com.example.domain.ApprovalSignature
+import com.example.domain.SigningKeyDescriptor
 import com.example.domain.TailscaleSecurity
 import com.example.model.AllowlistedCommand
 import com.example.model.AuditEntry
@@ -10,6 +12,7 @@ import com.example.model.ServerCapabilities
 import com.example.model.ServerConfig
 import com.example.model.ServerLogEntry
 import com.example.model.TerminalJob
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -23,9 +26,9 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
-import java.io.ByteArrayOutputStream
-import java.net.HttpURLConnection
-import java.net.URL
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -38,6 +41,15 @@ import java.util.Locale
 class ServerCommanderClient {
 
     private val json = Json { ignoreUnknownKeys = true }
+
+    private inline fun <T> runSuspendCatching(block: () -> T): Result<T> =
+        try {
+            Result.success(block())
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
 
     private fun validateConfig(config: ServerConfig) {
         if (!TailscaleSecurity.isAllowedServerHost(config.host)) {
@@ -53,7 +65,7 @@ class ServerCommanderClient {
 
     suspend fun fetchCapabilities(config: ServerConfig): Result<ServerCapabilities> =
         withContext(Dispatchers.IO) {
-            runCatching {
+            runSuspendCatching {
                 validateConfig(config)
                 val body = requestJson(config, "GET", "/api/capabilities")
                 val obj = json.parseToJsonElement(body).jsonObject
@@ -72,7 +84,7 @@ class ServerCommanderClient {
 
     suspend fun fetchLogs(config: ServerConfig): Result<List<ServerLogEntry>> =
         withContext(Dispatchers.IO) {
-            runCatching {
+            runSuspendCatching {
                 validateConfig(config)
                 val body = requestJson(config, "GET", "/api/logs")
                 val root = json.parseToJsonElement(body)
@@ -96,7 +108,7 @@ class ServerCommanderClient {
         command: AllowlistedCommand,
         relativePath: String? = null
     ): Result<DiagnosticOutput> = withContext(Dispatchers.IO) {
-        runCatching {
+        runSuspendCatching {
             validateConfig(config)
             if (command.acceptsPath && !relativePath.isNullOrBlank()) {
                 TailscaleSecurity.validateRelativeWorkspacePath(relativePath, allowCurrentDir = true)?.let {
@@ -126,7 +138,7 @@ class ServerCommanderClient {
 
     suspend fun fetchPendingRequests(config: ServerConfig): Result<List<TerminalJob>> =
         withContext(Dispatchers.IO) {
-            runCatching {
+            runSuspendCatching {
                 validateConfig(config)
                 val body = requestJson(config, "GET", "/api/terminal/requests/pending")
                 val obj = json.parseToJsonElement(body).jsonObject
@@ -141,7 +153,7 @@ class ServerCommanderClient {
         mode: String = "isolated",
         cwd: String? = null
     ): Result<TerminalJob> = withContext(Dispatchers.IO) {
-        runCatching {
+        runSuspendCatching {
             validateConfig(config)
             val payload = buildJsonObject {
                 put("command", command)
@@ -153,28 +165,75 @@ class ServerCommanderClient {
         }
     }
 
-    suspend fun approveRequest(config: ServerConfig, id: String): Result<TerminalJob> =
+    suspend fun approveRequest(
+        config: ServerConfig,
+        id: String,
+        signature: ApprovalSignature? = null
+    ): Result<TerminalJob> =
         withContext(Dispatchers.IO) {
-            runCatching {
+            runSuspendCatching {
                 validateConfig(config)
                 if (!config.hasApprovalToken) {
                     throw IllegalArgumentException("Separate 32+ character local approval token required.")
                 }
-                val payload = buildJsonObject { put("id", id) }.toString()
+                val payload = buildJsonObject {
+                    put("id", id)
+                    if (signature != null) {
+                        put("signature", signature.signatureB64)
+                        put("signatureAlgorithm", signature.algorithm)
+                        put("keyFingerprint", signature.keyFingerprint)
+                    }
+                }.toString()
+                val extraHeaders = if (signature != null) {
+                    mapOf(
+                        "X-SC-Approval-Signature" to signature.signatureB64,
+                        "X-SC-Signature-Alg" to signature.algorithm,
+                        "X-SC-Key-Fingerprint" to signature.keyFingerprint
+                    )
+                } else emptyMap()
                 val body = requestJson(
                     config = config,
                     method = "POST",
                     path = "/api/terminal/approve",
                     body = payload,
-                    includeApprovalToken = true
+                    includeApprovalToken = true,
+                    extraHeaders = extraHeaders
                 )
                 parseJob(json.parseToJsonElement(body).jsonObject)
             }
         }
 
+    suspend fun registerSigningPublicKey(
+        config: ServerConfig,
+        descriptor: SigningKeyDescriptor
+    ): Result<Boolean> = withContext(Dispatchers.IO) {
+        runSuspendCatching {
+            validateConfig(config)
+            if (!config.hasApprovalToken) {
+                throw IllegalArgumentException("Separate 32+ character local approval token required.")
+            }
+            require(descriptor.publicKeyPem.isNotBlank()) {
+                "AndroidKeyStore ECDSA public key is unavailable on this device."
+            }
+            val payload = buildJsonObject {
+                put("algorithm", descriptor.algorithm)
+                put("fingerprint", descriptor.fingerprint)
+                put("publicKeyPem", descriptor.publicKeyPem)
+            }.toString()
+            requestJson(
+                config = config,
+                method = "POST",
+                path = "/api/terminal/signing-key",
+                body = payload,
+                includeApprovalToken = true
+            )
+            true
+        }
+    }
+
     suspend fun rejectRequest(config: ServerConfig, id: String, reason: String): Result<TerminalJob> =
         withContext(Dispatchers.IO) {
-            runCatching {
+            runSuspendCatching {
                 validateConfig(config)
                 if (!config.hasApprovalToken) {
                     throw IllegalArgumentException("Separate 32+ character local approval token required.")
@@ -196,7 +255,7 @@ class ServerCommanderClient {
 
     suspend fun revokeRequest(config: ServerConfig, id: String): Result<TerminalJob> =
         withContext(Dispatchers.IO) {
-            runCatching {
+            runSuspendCatching {
                 validateConfig(config)
                 val body = requestJson(config, "POST", "/api/terminal/requests/${encode(id)}/revoke", "{}")
                 parseJob(json.parseToJsonElement(body).jsonObject)
@@ -205,7 +264,7 @@ class ServerCommanderClient {
 
     suspend fun revokeAll(config: ServerConfig): Result<Boolean> =
         withContext(Dispatchers.IO) {
-            runCatching {
+            runSuspendCatching {
                 validateConfig(config)
                 requestJson(config, "POST", "/api/terminal/revoke-all", "{}")
                 true
@@ -217,7 +276,7 @@ class ServerCommanderClient {
         sessionId: String,
         input: String
     ): Result<TerminalJob> = withContext(Dispatchers.IO) {
-        runCatching {
+        runSuspendCatching {
             validateConfig(config)
             val payload = buildJsonObject { put("input", input) }.toString()
             val body = requestJson(
@@ -234,7 +293,7 @@ class ServerCommanderClient {
         config: ServerConfig,
         sessionId: String
     ): Result<PersistentSessionInfo> = withContext(Dispatchers.IO) {
-        runCatching {
+        runSuspendCatching {
             validateConfig(config)
             val body = requestJson(
                 config,
@@ -252,11 +311,32 @@ class ServerCommanderClient {
         }
     }
 
+    suspend fun streamSessionWebSocket(
+        config: ServerConfig,
+        sessionId: String,
+        onChunk: (output: String, status: String?) -> Unit
+    ) {
+        validateConfig(config)
+        val path = "/api/terminal/sessions/${encode(sessionId.trim())}/stream"
+        val useTls = config.baseUrl.startsWith("https://", ignoreCase = true)
+        TailscaleWebSocketClient.streamSession(config, path, useTls) { frame ->
+            val trimmed = frame.trim()
+            if (trimmed.startsWith("{")) {
+                val obj = runCatching { json.parseToJsonElement(trimmed).jsonObject }.getOrNull()
+                if (obj != null) {
+                    onChunk(obj.str("output") ?: obj.str("chunk") ?: "", obj.str("status"))
+                    return@streamSession
+                }
+            }
+            onChunk(frame, null)
+        }
+    }
+
     suspend fun closeSession(
         config: ServerConfig,
         sessionId: String
     ): Result<Boolean> = withContext(Dispatchers.IO) {
-        runCatching {
+        runSuspendCatching {
             validateConfig(config)
             val body = requestJson(
                 config,
@@ -270,7 +350,7 @@ class ServerCommanderClient {
 
     suspend fun fetchAudit(config: ServerConfig, limit: Int = 50): Result<List<AuditEntry>> =
         withContext(Dispatchers.IO) {
-            runCatching {
+            runSuspendCatching {
                 validateConfig(config)
                 val body = requestJson(config, "GET", "/api/terminal/audit?limit=$limit")
                 val arr = json.parseToJsonElement(body).jsonObject["entries"]?.jsonArray ?: JsonArray(emptyList())
@@ -289,7 +369,7 @@ class ServerCommanderClient {
 
     suspend fun readWorkspaceFile(config: ServerConfig, relativePath: String): Result<String> =
         withContext(Dispatchers.IO) {
-            runCatching {
+            runSuspendCatching {
                 validateConfig(config)
                 TailscaleSecurity.validateRelativeWorkspacePath(relativePath)?.let {
                     throw IllegalArgumentException(it)
@@ -312,7 +392,7 @@ class ServerCommanderClient {
         relativePath: String,
         replacements: List<ReplacementPair>
     ): Result<String> = withContext(Dispatchers.IO) {
-        runCatching {
+        runSuspendCatching {
             validateConfig(config)
             TailscaleSecurity.validateRelativeWorkspacePath(relativePath)?.let {
                 throw IllegalArgumentException(it)
@@ -355,9 +435,10 @@ class ServerCommanderClient {
         method: String,
         path: String,
         body: String? = null,
-        includeApprovalToken: Boolean = false
+        includeApprovalToken: Boolean = false,
+        extraHeaders: Map<String, String> = emptyMap()
     ): String {
-        val (code, responseText) = requestRaw(config, method, path, body, includeApprovalToken)
+        val (code, responseText) = requestRaw(config, method, path, body, includeApprovalToken, extraHeaders)
         if (code !in 200..299) {
             val errorMsg = runCatching {
                 json.parseToJsonElement(responseText).jsonObject.str("error")
@@ -372,47 +453,44 @@ class ServerCommanderClient {
         method: String,
         path: String,
         body: String? = null,
-        includeApprovalToken: Boolean = false
+        includeApprovalToken: Boolean = false,
+        extraHeaders: Map<String, String> = emptyMap()
     ): Pair<Int, String> {
-        val maxResponseBytes = TailscaleSecurity.MAX_WORKSPACE_FILE_BYTES + 65_536
-        val conn = (URL(config.baseUrl + path).openConnection() as HttpURLConnection).apply {
-            requestMethod = method
-            instanceFollowRedirects = false
-            connectTimeout = 5000
-            readTimeout = 10000
-            setRequestProperty("Authorization", "Bearer ${config.authToken}")
-            setRequestProperty("Accept", "application/json, text/plain")
-            if (includeApprovalToken && config.approvalToken.isNotBlank()) {
-                setRequestProperty("X-SC-Approval-Token", config.approvalToken)
-            }
-            if (body != null) {
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json")
-                outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-            }
+        val maxResponseBytes = TailscaleSecurity.MAX_WORKSPACE_FILE_BYTES + 65_536L
+        val upperMethod = method.uppercase()
+        val reqBody = when {
+            body != null -> body.toRequestBody(JSON_MEDIA_TYPE)
+            upperMethod in setOf("POST", "PUT", "PATCH") -> "".toRequestBody(JSON_MEDIA_TYPE)
+            else -> null
         }
-        return try {
-            val code = conn.responseCode
-            val stream = if (code in 200..399) conn.inputStream else conn.errorStream
-            val text = stream?.use { input ->
-                val out = ByteArrayOutputStream()
-                val buf = ByteArray(8192)
-                var total = 0
-                while (true) {
-                    val read = input.read(buf)
-                    if (read == -1) break
-                    total += read
-                    if (total > maxResponseBytes) {
-                        throw IllegalStateException("Server response exceeded maximum allowed size.")
-                    }
-                    out.write(buf, 0, read)
+        val req = Request.Builder()
+            .url(config.baseUrl + path)
+            .method(upperMethod, reqBody)
+            .header("Authorization", "Bearer ${config.authToken}")
+            .header("Accept", "application/json, text/plain")
+            .apply {
+                if (includeApprovalToken && config.approvalToken.isNotBlank()) {
+                    header("X-SC-Approval-Token", config.approvalToken)
                 }
-                out.toString(Charsets.UTF_8.name())
+                extraHeaders.forEach { (k, v) -> header(k, v) }
+            }
+            .build()
+
+        return HttpClientPool.executeWithRetry(
+            client = commanderHttpClient,
+            request = req,
+            allowRetryOnPost = false
+        ) { resp ->
+            val text = resp.body?.byteStream()?.use { input ->
+                TailscaleSecurity.readBoundedBytes(input, maxResponseBytes).toString(Charsets.UTF_8)
             } ?: ""
-            code to text
-        } finally {
-            conn.disconnect()
+            resp.code to text
         }
+    }
+
+    private companion object {
+        val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        val commanderHttpClient by lazy { HttpClientPool.clientWithTimeouts(5_000L, 10_000L) }
     }
 
     class HttpStatusException(val statusCode: Int, message: String) : IllegalStateException(message)

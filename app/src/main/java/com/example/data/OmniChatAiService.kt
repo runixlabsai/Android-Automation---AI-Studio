@@ -157,6 +157,7 @@ class OmniChatAiService {
         ragContext: String,
         attachedImage: Bitmap? = null,
         preferredModel: String = PRIMARY_MODEL,
+        extraSystemAppendix: String = "",
         onChunk: (String) -> Unit
     ): String {
         val basePersona = activeAgent?.let {
@@ -164,10 +165,16 @@ class OmniChatAiService {
                 "Toolset focus: ${it.toolset.joinToString(", ").ifBlank { "general" }}.\n${it.systemPrompt}"
         } ?: "You are OmniChat Copilot inside Android Automation - AI Studio, a stark high-contrast governance & orchestration command center. Give crisp, actionable answers."
 
-        val systemInstruction = if (ragContext.isNotBlank()) {
-            "$basePersona\n\nRelevant Notes Vault & Knowledge Graph context (ground your answer in these when applicable):\n$ragContext"
-        } else {
-            basePersona
+        val systemInstruction = buildString {
+            append(basePersona)
+            if (ragContext.isNotBlank()) {
+                append("\n\nRelevant Notes Vault & Knowledge Graph context (ground your answer in these when applicable):\n")
+                append(ragContext)
+            }
+            if (extraSystemAppendix.isNotBlank()) {
+                append("\n\n")
+                append(extraSystemAppendix)
+            }
         }
 
         val chatHistory = historyMessages.takeLast(12).map { msg ->

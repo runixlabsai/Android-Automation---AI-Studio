@@ -422,9 +422,9 @@ class OmniChatRepository(private val db: FirebaseFirestore) {
                 mapOf(
                     "userId" to uid,
                     "sourceTitle" to cleanTitle,
-                    "summary" to extraction.summary.take(4000),
-                    "actionItems" to extraction.actionItems.take(20),
-                    "riskFlags" to extraction.riskFlags.take(20),
+                    "summary" to extraction.summary.trim().ifBlank { "No summary generated." }.take(4000),
+                    "actionItems" to extraction.actionItems.map { it.trim().take(120) }.filter { it.isNotEmpty() }.take(20),
+                    "riskFlags" to extraction.riskFlags.map { it.trim().take(120) }.filter { it.isNotEmpty() }.take(20),
                     "entityCount" to createdNodeCount.toLong(),
                     "edgeCount" to edgeCount.toLong(),
                     "originalBytes" to originalBytes.coerceIn(0, 2_000_000).toLong(),

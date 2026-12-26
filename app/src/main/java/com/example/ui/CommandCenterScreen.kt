@@ -81,6 +81,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -107,6 +108,7 @@ import com.example.model.VaultSubTab
 import com.example.ui.components.CommandCardSurface
 import com.example.ui.components.CommandHeroSummaryCard
 import com.example.ui.components.ExpandableCommandCard
+import com.example.ui.components.HighContrastBadge
 import com.example.ui.components.ProjectStatusSection
 import com.example.ui.components.QuickCapabilityGrid
 import com.example.ui.components.VariationQuickStrip
@@ -115,10 +117,15 @@ import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Usb
 import androidx.compose.material.icons.outlined.Wifi
 import com.example.domain.IncidentBundleHelper
-import com.example.domain.PiiMasker
+import com.example.domain.PlaybookExecutionHost
+import com.example.domain.PlaybookRunner
 import com.example.model.AllowlistedCommand
+import com.example.model.DiagnosticOutput
+import com.example.model.McpComponent
+import com.example.model.McpInvocationResult
+import com.example.model.McpToolDescriptor
 import com.example.model.WorkflowPlaybook
-import com.example.model.WorkflowStepKind
+import kotlinx.coroutines.launch
 import com.example.ui.screens.AbacProfileDialog
 import com.example.ui.screens.ActionsAndDiagnosticsSection
 import com.example.ui.screens.AgentStudioSection
@@ -131,6 +138,8 @@ import com.example.ui.screens.FilesAndPatcherSection
 import com.example.ui.screens.JobsAndApprovalSection
 import com.example.ui.screens.KnowledgeGraphSection
 import com.example.ui.screens.McpHubSection
+import com.example.ui.screens.ScenarioLibraryDialog
+import com.example.ui.screens.ScenarioLibraryTab
 import com.example.ui.screens.ServerSettingsDialog
 import com.example.ui.screens.UnifiedChatSection
 import com.example.ui.screens.VariationPickerDialog
@@ -149,6 +158,8 @@ fun CommandCenterScreen(
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val omniState = omniViewModel?.uiState?.collectAsStateWithLifecycle()?.value
+    val emptySwarmFlow = remember { kotlinx.coroutines.flow.MutableStateFlow(com.example.model.SwarmRunState()) }
+    val swarmState by (omniViewModel?.swarmState ?: emptySwarmFlow).collectAsStateWithLifecycle()
     val piiMaskEnabled = omniState?.piiMaskEnabled ?: true
     val c = CommandColors
     val context = LocalContext.current
@@ -160,6 +171,9 @@ fun CommandCenterScreen(
     var showProvidersDialog by remember { mutableStateOf(false) }
     var showAbacDialog by remember { mutableStateOf(false) }
     var showPlaybooksDialog by remember { mutableStateOf(false) }
+    var showSwarmDialog by remember { mutableStateOf(false) }
+    var showFleetDialog by remember { mutableStateOf(false) }
+    var scenarioLibraryInitialTab by remember { mutableStateOf<ScenarioLibraryTab?>(null) }
     var localVaultSubTab by remember { mutableStateOf(VaultSubTab.MCP) }
     var pendingZlibExportLabel by remember { mutableStateOf("archive") }
     var pendingZlibExportPayload by remember { mutableStateOf("") }
@@ -170,62 +184,93 @@ fun CommandCenterScreen(
         omniViewModel?.selectSubTab(sub)
     }
 
-    val runPlaybook: (WorkflowPlaybook) -> Unit = { playbook ->
-        viewModel.appendPlaybookLog("Started playbook: ${playbook.name} (${playbook.steps.size} steps)")
-        playbook.steps.forEach { step ->
-            when (step.kind) {
-                WorkflowStepKind.DIAGNOSTIC -> {
-                    val cmd = AllowlistedCommand.entries.firstOrNull { it.wireName.equals(step.parameter, ignoreCase = true) }
-                        ?: AllowlistedCommand.GIT_STATUS
-                    viewModel.runDiagnosticCommand(cmd)
-                    viewModel.appendPlaybookLog("• Diagnostic queued: ${cmd.wireName}")
-                }
-                WorkflowStepKind.PII_SCRUB -> {
-                    val src = state.lastDiagnostic?.stdout ?: state.workspaceContent
-                    val res = PiiMasker.mask(src)
-                    viewModel.appendPlaybookLog("• PII scrub complete (${res.redactionCount} redaction(s))")
-                }
-                WorkflowStepKind.AI_ANALYZE -> {
-                    if (omniViewModel != null) {
-                        val diag = state.lastDiagnostic?.stdout?.take(1200).orEmpty()
-                        val prompt = buildString {
-                            append(step.parameter.ifBlank { "Summarize key risks and next safe remediation steps." })
-                            if (diag.isNotBlank()) append("\n\nLatest diagnostic output:\n```\n$diag\n```")
-                        }
-                        omniViewModel.sendChatMessage(prompt)
-                        viewModel.appendPlaybookLog("• Dispatched AI analysis to ${omniState?.activeProvider?.displayName ?: "Gemini"}")
-                    } else {
-                        viewModel.appendPlaybookLog("• AI analysis skipped (sign in to unlock OmniChat AI)")
-                    }
-                }
-                WorkflowStepKind.EXTRACT_GRAPH -> {
-                    val src = state.lastDiagnostic?.stdout ?: state.workspaceContent
-                    if (omniViewModel != null && src.isNotBlank()) {
-                        omniViewModel.loadTextIntoExtractor(playbook.name, src)
-                        viewModel.appendPlaybookLog("• Loaded ${src.length} chars into Batch Extractor")
-                    } else {
-                        viewModel.appendPlaybookLog("• Extract skipped (no signed-in vault or source text)")
-                    }
-                }
-                WorkflowStepKind.QUEUE_APPROVAL -> {
-                    val cmd = step.parameter.ifBlank { "git status --short --branch" }
-                    viewModel.queueSuggestedCommand(cmd)
-                    viewModel.appendPlaybookLog("• Queued command for Governance approval: $cmd")
-                }
-                WorkflowStepKind.MCP_TOOL -> {
-                    val comp = state.mcpComponents.firstOrNull { it.enabled && it.tools.any { t -> t.name == step.parameter } }
-                        ?: state.mcpComponents.firstOrNull { it.enabled }
-                    val tool = comp?.tools?.firstOrNull { it.name == step.parameter }
-                    if (comp != null && tool != null) {
-                        viewModel.invokeMcpTool(comp, tool, "{}")
-                        viewModel.appendPlaybookLog("• Invoked MCP tool ${comp.name}/${tool.name}")
-                    } else {
-                        viewModel.appendPlaybookLog("• MCP tool '${step.parameter}' not found on enabled components")
-                    }
-                }
+    LaunchedEffect(omniViewModel) {
+        omniViewModel?.bindMcpBridge(
+            componentsProvider = { viewModel.uiState.value.mcpComponents },
+            executor = { comp, tool, args -> viewModel.invokeMcpToolSuspend(comp, tool, args) }
+        )
+    }
+
+    val buildLogsPayload: () -> String = {
+        val s = viewModel.uiState.value
+        buildString {
+            appendLine("# Governance Terminal Export")
+            appendLine("Audit Entries: ${s.auditEntries.size}")
+            s.auditEntries.forEach { appendLine("${it.time} | ${it.event} | ${it.summary}") }
+            if (s.serverLogs.isNotEmpty()) {
+                appendLine("\n# Server Logs")
+                s.serverLogs.forEach { appendLine("${it.time} | ${it.message}") }
+            }
+            if (s.sessionEvents.isNotEmpty()) {
+                appendLine("\n# App Session Activity")
+                s.sessionEvents.forEach { appendLine("${it.time} | ${it.name}") }
             }
         }
-        viewModel.showBanner("Executed playbook '${playbook.name}'.")
+    }
+
+    val runPlaybook: (WorkflowPlaybook) -> Unit = { playbook ->
+        scope.launch {
+            PlaybookRunner.execute(
+                playbook = playbook,
+                host = object : PlaybookExecutionHost {
+                    override fun initialPrevOutput(): String = viewModel.uiState.value.lastDiagnostic?.stdout.orEmpty()
+                    override fun initialPrevFailed(): Boolean = (viewModel.uiState.value.lastDiagnostic?.exitCode ?: 0) != 0
+                    override fun workspaceContentFallback(): String = viewModel.uiState.value.workspaceContent
+                    override fun enabledMcpComponents(): List<McpComponent> = viewModel.uiState.value.mcpComponents.filter { it.enabled }
+                    override fun enabledBackupTargetCount(): Int = viewModel.uiState.value.backupTargets.count { it.enabled }
+                    override fun activeProviderName(): String = omniViewModel?.uiState?.value?.activeProvider?.displayName ?: "Gemini"
+                    override suspend fun runDiagnostic(command: AllowlistedCommand): Result<DiagnosticOutput> = viewModel.runDiagnosticAndWait(command)
+                    override suspend fun sendAiAnalysis(prompt: String): Boolean {
+                        val vm = omniViewModel ?: return false
+                        vm.sendChatMessage(prompt)
+                        return true
+                    }
+                    override fun loadIntoExtractor(title: String, source: String): Boolean {
+                        val vm = omniViewModel ?: return false
+                        vm.loadTextIntoExtractor(title, source)
+                        return true
+                    }
+                    override fun queueCommandForApproval(command: String) = viewModel.queueSuggestedCommand(command)
+                    override suspend fun invokeMcpTool(component: McpComponent, tool: McpToolDescriptor, argsJson: String): McpInvocationResult =
+                        viewModel.invokeMcpToolSuspend(component, tool, argsJson)
+                    override suspend fun runAllBackups(): Int = viewModel.runAllBackupsSuspend(
+                        extraVaultMarkdown = omniViewModel?.buildExportableVaultJson().orEmpty(),
+                        extraAuditSummary = buildLogsPayload()
+                    )
+                    override fun stagePatchPreview(content: String) = viewModel.importPatchSuggestion("", content)
+                    override fun logStep(line: String) = viewModel.appendPlaybookLog(line)
+                }
+            )
+            viewModel.showBanner("Executed playbook '${playbook.name}'.")
+        }
+    }
+
+    LaunchedEffect(state.pendingAutoPlaybookId) {
+        val pbId = state.pendingAutoPlaybookId ?: return@LaunchedEffect
+        val pb = viewModel.findPlaybookById(pbId)
+        viewModel.clearPendingAutoPlaybook()
+        if (pb != null) {
+            runPlaybook(pb)
+        } else {
+            viewModel.showBanner("Playbook '$pbId' not found in catalog.")
+        }
+    }
+
+    LaunchedEffect(state.pendingAutoSwarmGoal, omniViewModel != null) {
+        val goal = state.pendingAutoSwarmGoal ?: return@LaunchedEffect
+        if (omniViewModel != null) {
+            val defaultPreset = com.example.model.SwarmTemplates.presets(
+                omniState?.activeProvider ?: com.example.model.AiProvider.GEMINI
+            ).first()
+            viewModel.clearPendingAutoSwarm()
+            omniViewModel.launchSwarm(
+                goal = goal,
+                presetName = defaultPreset.name,
+                tasks = defaultPreset.tasks,
+                enableCritic = true
+            )
+            showSwarmDialog = true
+        }
     }
 
     val shareIncidentBundle: () -> Unit = {
@@ -284,22 +329,6 @@ fun CommandCenterScreen(
         exportZlibLauncher.launch(fileName)
     }
 
-    val buildLogsPayload: () -> String = {
-        buildString {
-            appendLine("# Governance Terminal Export")
-            appendLine("Audit Entries: ${state.auditEntries.size}")
-            state.auditEntries.forEach { appendLine("${it.time} | ${it.event} | ${it.summary}") }
-            if (state.serverLogs.isNotEmpty()) {
-                appendLine("\n# Server Logs")
-                state.serverLogs.forEach { appendLine("${it.time} | ${it.message}") }
-            }
-            if (state.sessionEvents.isNotEmpty()) {
-                appendLine("\n# App Session Activity")
-                state.sessionEvents.forEach { appendLine("${it.time} | ${it.name}") }
-            }
-        }
-    }
-
     val pendingCount = if (state.isLiveConnected) {
         state.pendingJobs.size
     } else {
@@ -325,6 +354,9 @@ fun CommandCenterScreen(
             onOpenZlibInspector = { openZlibPicker.launch(arrayOf("*/*")) },
             onExportLogsZlib = { triggerZlibExport("governance-logs.zlib", "logs", buildLogsPayload()) },
             onOpenPlaybooks = { showPlaybooksDialog = true },
+            onOpenScenarioLibrary = { scenarioLibraryInitialTab = ScenarioLibraryTab.PLAYBOOKS },
+            onOpenSwarmHub = { showSwarmDialog = true },
+            onOpenFleetFanOut = { showFleetDialog = true },
             onSelectVaultSubTab = selectVaultSubTab,
             onRequestSignIn = onRequestSignIn
         )
@@ -345,6 +377,7 @@ fun CommandCenterScreen(
             }
     ) {
         val useRail = maxWidth >= 600.dp
+        val useTwoPane = maxWidth >= 840.dp
 
         Scaffold(
             containerColor = c.bg,
@@ -535,6 +568,8 @@ fun CommandCenterScreen(
                                 }
                                 item("network_usb_quick_strip") {
                                     val net = state.hardwareSnapshot.network
+                                    val bt = state.hardwareSnapshot.bluetooth
+                                    val nfc = state.hardwareSnapshot.nfc
                                     val usbCount = state.hardwareSnapshot.usbDevices.size
                                     val extCount = state.hardwareSnapshot.storageVolumes.count { it.isRemovable }
                                     CommandCardSurface(
@@ -570,7 +605,7 @@ fun CommandCenterScreen(
                                                         color = c.textPrimary
                                                     )
                                                     Text(
-                                                        text = "USB: $usbCount · Ext Drives: $extCount · Backup Targets: ${state.backupTargets.size}",
+                                                        text = "USB:$usbCount · Ext:$extCount · BT:${bt.bondedDevices.size} · NFC:${if (nfc.readerModeActive) "Armed" else if (nfc.isEnabled) "Ready" else "Off"} · Rules:${state.triggerRules.count { it.enabled }}",
                                                         style = MaterialTheme.typography.labelSmall,
                                                         color = c.textSecondary
                                                     )
@@ -580,8 +615,52 @@ fun CommandCenterScreen(
                                         }
                                     }
                                 }
+                                state.predictiveRecommendations.firstOrNull()?.let { topPred ->
+                                    item("status_predictive_card") {
+                                        CommandCardSurface(accentColor = c.warn, highlightBorder = true) {
+                                            Column(
+                                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                                modifier = Modifier.testTag("status_predictive_card")
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Text(
+                                                        text = "Predictive Next Action · ${topPred.confidencePercent}%",
+                                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                                        color = c.warn
+                                                    )
+                                                    HighContrastBadge(topPred.triggerSignal.uppercase(), c.surfaceElevated, c.warn)
+                                                }
+                                                Text(topPred.title, style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold), color = c.textPrimary)
+                                                Text(topPred.reason, style = MaterialTheme.typography.labelSmall, color = c.textSecondary)
+                                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                    Button(
+                                                        onClick = { viewModel.executePredictiveRecommendation(topPred) },
+                                                        colors = ButtonDefaults.buttonColors(containerColor = c.warn, contentColor = c.bg),
+                                                        modifier = Modifier.heightIn(min = 48.dp).testTag("status_predictive_exec_button")
+                                                    ) {
+                                                        Text("Execute Suggestion", fontWeight = FontWeight.Bold)
+                                                    }
+                                                    OutlinedButton(
+                                                        onClick = {
+                                                            selectVaultSubTab(VaultSubTab.IO)
+                                                            viewModel.selectTab(CommandTab.VAULT)
+                                                        },
+                                                        border = BorderStroke(1.dp, c.accent),
+                                                        modifier = Modifier.heightIn(min = 48.dp)
+                                                    ) {
+                                                        Text("BT / NFC / Triggers", color = c.accent)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 item("omnichat_hub_metrics") {
-                                    if (omniState != null && omniViewModel != null) {
+                                    if (omniState != null) {
                                         CommandCardSurface(accentColor = c.accent, highlightBorder = true) {
                                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -619,13 +698,14 @@ fun CommandCenterScreen(
 
                             CommandTab.CHAT -> item("unified_chat_section") {
                                 if (omniViewModel != null && omniState != null) {
+                                    val liveStreamingReply by omniViewModel.streamingReplyFlow.collectAsStateWithLifecycle()
                                     UnifiedChatSection(
                                         agents = omniState.agents,
                                         activeAgent = omniState.activeAgent,
                                         activeProvider = omniState.activeProvider,
                                         activeModel = omniState.activeModel,
                                         configuredProviders = omniState.configuredProviders,
-                                        messages = omniState.chatMessages,
+                                        messages = omniState.visibleThreadMessages,
                                         citationsByMessageKey = omniState.citationsByMessageKey,
                                         chatInput = omniState.chatInput,
                                         attachedImage = omniState.attachedImage,
@@ -633,7 +713,7 @@ fun CommandCenterScreen(
                                         useRagContext = omniState.useRagContext,
                                         piiMaskEnabled = omniState.piiMaskEnabled,
                                         isStreaming = omniState.isAiStreaming,
-                                        streamingReply = omniState.streamingReplyText,
+                                        streamingReply = liveStreamingReply.ifBlank { omniState.streamingReplyText },
                                         noteCount = omniState.notes.size,
                                         nodeCount = omniState.graphNodes.size,
                                         onSelectProvider = omniViewModel::selectProvider,
@@ -678,7 +758,18 @@ fun CommandCenterScreen(
                                         onCreateThread = omniViewModel::createThread,
                                         onSelectThread = omniViewModel::selectThread,
                                         onDeleteThread = omniViewModel::deleteThread,
-                                        onSelectPromptTemplate = { omniViewModel.updateChatInput(it) }
+                                        onSelectPromptTemplate = { omniViewModel.updateChatInput(it) },
+                                        activeThreadSummary = omniState.activeThreadSummary,
+                                        threadTokenEstimate = omniState.threadTokenEstimate,
+                                        isCompacting = omniState.isCompacting,
+                                        onCompactThread = omniViewModel::compactActiveThread,
+                                        mcpToolCallingEnabled = omniState.mcpToolCallingEnabled,
+                                        pendingMcpToolCalls = omniState.pendingMcpToolCalls,
+                                        onToggleMcpToolCalling = omniViewModel::toggleMcpToolCalling,
+                                        onApprovePendingMcpTool = omniViewModel::approvePendingMcpTool,
+                                        onDismissPendingMcpTool = omniViewModel::dismissPendingMcpTool,
+                                        onOpenSwarmHub = { showSwarmDialog = true },
+                                        secretFindings = if (omniState.piiMaskEnabled) emptyList() else omniState.secretFindings
                                     )
                                 } else {
                                     LocalModeCloudCard(onRequestSignIn = onRequestSignIn)
@@ -720,7 +811,15 @@ fun CommandCenterScreen(
                                                     viewModel.showBanner("Sign in to send MCP catalog to OmniChat AI.")
                                                 }
                                             },
-                                            onNotify = viewModel::showBanner
+                                            onNotify = viewModel::showBanner,
+                                            discoveredServices = state.discoveredServices,
+                                            isDiscoveringServices = state.isDiscoveringServices,
+                                            onDiscoverServices = viewModel::discoverNetworkServices,
+                                            onImportDiscoveredMcp = viewModel::importDiscoveredEndpointToMcp,
+                                            onInstallSecOpsTemplates = viewModel::installSecOpsTemplates,
+                                            onStageFixInPatcher = viewModel::stageSarifFindingFix,
+                                            piiMaskEnabled = piiMaskEnabled,
+                                            serverProfiles = state.serverProfiles
                                         )
                                         VaultSubTab.DEV -> DevWorkspaceSection(
                                             systems = state.devSystems,
@@ -729,7 +828,11 @@ fun CommandCenterScreen(
                                             onResetDefaults = viewModel::resetDevSystems,
                                             onQueueCliCommand = viewModel::queueSuggestedCommand,
                                             onExposeAsMcp = viewModel::exposeDevSystemAsMcp,
-                                            onNotify = viewModel::showBanner
+                                            onNotify = viewModel::showBanner,
+                                            discoveredServices = state.discoveredServices,
+                                            isDiscoveringServices = state.isDiscoveringServices,
+                                            onDiscoverServices = viewModel::discoverNetworkServices,
+                                            onImportDiscoveredEndpoint = viewModel::importDiscoveredEndpointToDev
                                         )
                                         VaultSubTab.IO -> ConnectionsAndBackupSection(
                                             snapshot = state.hardwareSnapshot,
@@ -737,7 +840,19 @@ fun CommandCenterScreen(
                                             backupSettings = state.backupSettings,
                                             backupHistory = state.backupHistory,
                                             isBusy = state.isBusy,
+                                            pendingRestorePassphraseUri = state.pendingRestorePassphraseUri,
+                                            triggerRules = state.triggerRules,
+                                            predictiveRecommendations = state.predictiveRecommendations,
+                                            triggerActivityLog = state.triggerActivityLog,
                                             onRefreshHardware = viewModel::refreshHardwareSnapshot,
+                                            onScanBluetoothLe = viewModel::scanBluetoothLe,
+                                            onToggleNfcReaderMode = viewModel::setNfcReaderModeActive,
+                                            onSimulateNfcTag = viewModel::simulateNfcTag,
+                                            onAddTriggerRule = viewModel::addTriggerRule,
+                                            onToggleTriggerRule = viewModel::toggleTriggerRule,
+                                            onDeleteTriggerRule = viewModel::deleteTriggerRule,
+                                            onTestFireTriggerRule = viewModel::testFireTriggerRule,
+                                            onExecutePredictive = viewModel::executePredictiveRecommendation,
                                             onAddBackupTarget = viewModel::addBackupTarget,
                                             onToggleBackupTarget = viewModel::toggleBackupTarget,
                                             onDeleteBackupTarget = viewModel::deleteBackupTarget,
@@ -755,6 +870,13 @@ fun CommandCenterScreen(
                                                 )
                                             },
                                             onUpdateSettings = viewModel::updateBackupSettings,
+                                            onSaveBackupPassphrase = viewModel::saveBackupEncryptionPassphrase,
+                                            onRestoreBackupUri = { uri, pass ->
+                                                viewModel.restoreBackupFromUri(uri, pass) { md ->
+                                                    omniViewModel?.restoreMarkdownVaultBackup(md)
+                                                }
+                                            },
+                                            onDismissRestorePassphrase = viewModel::dismissRestorePassphrasePrompt,
                                             onNotify = viewModel::showBanner
                                         )
                                         VaultSubTab.NOTES -> if (omniViewModel != null && omniState != null) {
@@ -863,6 +985,13 @@ fun CommandCenterScreen(
                                                 Text("Playbooks", color = c.accent)
                                             }
                                             OutlinedButton(
+                                                onClick = { scenarioLibraryInitialTab = ScenarioLibraryTab.PLAYBOOKS },
+                                                border = BorderStroke(1.dp, c.warn),
+                                                modifier = Modifier.testTag("open_scenario_library_button")
+                                            ) {
+                                                Text("Scenario Library", color = c.warn)
+                                            }
+                                            OutlinedButton(
                                                 onClick = shareIncidentBundle,
                                                 border = BorderStroke(1.dp, c.border),
                                                 modifier = Modifier.testTag("share_incident_bundle_button")
@@ -870,6 +999,27 @@ fun CommandCenterScreen(
                                                 Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(16.dp))
                                                 Spacer(modifier = Modifier.size(4.dp))
                                                 Text("Share Bundle")
+                                            }
+                                            OutlinedButton(
+                                                onClick = {
+                                                    val mcpFindings = state.lastMcpResult?.outputJson
+                                                        ?.let { com.example.domain.SecurityFindingsParser.parseFindings(it) }
+                                                        .orEmpty()
+                                                    val stix = IncidentBundleHelper.exportStixBundleJson(
+                                                        hostLabel = if (state.isLiveConnected) state.serverConfig.host else "Local",
+                                                        nodes = omniState?.graphNodes.orEmpty(),
+                                                        edges = omniState?.graphEdges.orEmpty(),
+                                                        findings = mcpFindings,
+                                                        applyPiiMask = piiMaskEnabled
+                                                    )
+                                                    IncidentBundleHelper.shareTextFile(context, "stix-2.1-bundle.json", stix, "application/json")
+                                                        .onSuccess { viewModel.showBanner("Exported STIX 2.1 threat/vulnerability bundle.") }
+                                                        .onFailure { viewModel.showBanner("STIX export failed: ${it.message}") }
+                                                },
+                                                border = BorderStroke(1.dp, c.accent),
+                                                modifier = Modifier.testTag("export_stix_bundle_button")
+                                            ) {
+                                                Text("STIX 2.1", color = c.accent)
                                             }
                                             OutlinedButton(
                                                 onClick = { triggerZlibExport("governance-logs.zlib", "logs", buildLogsPayload()) },
@@ -916,11 +1066,20 @@ fun CommandCenterScreen(
                                         sessionInputDraft = state.sessionInputDraft,
                                         sessionStatus = state.sessionStatus,
                                         sessionOutputBuffer = state.sessionOutputBuffer,
+                                        sessionBufferLineCount = state.sessionBufferLineCount,
+                                        sessionStreaming = state.sessionStreaming,
+                                        sessionStreamTransport = state.sessionStreamTransport,
+                                        auditChainStatus = state.auditChainStatus,
+                                        signingKeyFingerprint = state.signingKeyFingerprint,
+                                        onGetSigningPublicKeyPem = viewModel::getSigningPublicKeyPem,
+                                        onRegisterSigningKey = viewModel::registerDeviceSigningKey,
                                         piiMaskEnabled = piiMaskEnabled,
                                         macros = state.macros,
                                         onAddMacro = viewModel::addMacro,
                                         onDeleteMacro = viewModel::deleteMacro,
                                         onRunMacro = viewModel::runMacro,
+                                        onOpenScriptLibrary = { scenarioLibraryInitialTab = ScenarioLibraryTab.SCRIPTS },
+                                        onOpenFleetFanOut = { showFleetDialog = true },
                                         onNotify = viewModel::showBanner,
                                         onCommandChange = viewModel::updateCommandDraft,
                                         onModeChange = viewModel::updateCommandMode,
@@ -933,7 +1092,15 @@ fun CommandCenterScreen(
                                         onSessionInputChange = viewModel::updateSessionInputDraft,
                                         onSendSessionInput = viewModel::sendPersistentInput,
                                         onRefreshSession = viewModel::refreshPersistentSession,
-                                        onCloseSession = viewModel::closePersistentSession
+                                        onCloseSession = viewModel::closePersistentSession,
+                                        onToggleSessionStreaming = viewModel::toggleSessionStreaming,
+                                        onClearSessionBuffer = viewModel::clearSessionBuffer,
+                                        onExplainSessionOutput = if (omniViewModel != null) { output ->
+                                            omniViewModel.sendChatMessage(
+                                                "Explain any errors or anomalous output in this terminal session and propose safe remediation steps:\n```\n$output\n```"
+                                            )
+                                            viewModel.selectTab(CommandTab.CHAT)
+                                        } else null
                                     )
                                 }
                             }
@@ -1006,7 +1173,8 @@ fun CommandCenterScreen(
                                         onAddReplacement = viewModel::addReplacementRow,
                                         onRemoveReplacement = viewModel::removeReplacementRow,
                                         onUpdateReplacement = viewModel::updateReplacement,
-                                        onApplyPatch = viewModel::applyExactMatchPatch
+                                        onApplyPatch = viewModel::applyExactMatchPatch,
+                                        onStageFindingFix = { snippet, rem -> viewModel.importPatchSuggestion(snippet, rem) }
                                     )
                                 }
                             }
@@ -1067,6 +1235,73 @@ fun CommandCenterScreen(
                         item("bottom_spacer") { Spacer(modifier = Modifier.height(16.dp)) }
                     }
                 }
+
+                if (useTwoPane) {
+                    Column(
+                        modifier = Modifier
+                            .widthIn(min = 270.dp, max = 320.dp)
+                            .fillMaxHeight()
+                            .background(c.surface)
+                            .border(1.dp, c.border)
+                            .padding(14.dp)
+                            .testTag("tablet_two_pane_sidebar"),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "Live Command Sidebar",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                            color = c.accent
+                        )
+                        CommandCardSurface(accentColor = if (pendingCount > 0) c.warn else c.safe) {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = if (state.isLiveConnected) "Host: ${state.serverConfig.host}" else "Preview Mode",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = c.textPrimary
+                                )
+                                Text(
+                                    text = "Pending approvals: $pendingCount · MCP: ${state.mcpComponents.count { it.enabled }} enabled",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = c.textSecondary
+                                )
+                                Text(
+                                    text = "Transport: ${state.hardwareSnapshot.network.primaryTransport} · USB: ${state.hardwareSnapshot.usbDevices.size}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = c.textMuted
+                                )
+                            }
+                        }
+                        if (omniViewModel != null) {
+                            OutlinedButton(
+                                onClick = { showSwarmDialog = true },
+                                border = BorderStroke(1.dp, c.accent),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = if (swarmState.isRunning) "Swarm Active (${swarmState.workers.size})" else "Parallel Agent Swarm",
+                                    color = c.accent
+                                )
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = { showFleetDialog = true },
+                            border = BorderStroke(1.dp, c.border),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Fleet Fan-Out (${state.serverProfiles.size.coerceAtLeast(1)} hosts)")
+                        }
+                        Text(
+                            text = "Recent Session Events",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                            color = c.textSecondary
+                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            state.sessionEvents.take(6).forEach { ev ->
+                                Text("• ${ev.time}: ${ev.name}", style = MaterialTheme.typography.labelSmall, color = c.textMuted)
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1078,10 +1313,37 @@ fun CommandCenterScreen(
         WorkflowsAndPlaybooksDialog(
             playbooks = state.playbooks,
             executionLog = state.playbookExecutionLog,
+            predictiveRecommendations = state.predictiveRecommendations,
+            onExecutePredictive = { rec ->
+                showPlaybooksDialog = false
+                viewModel.executePredictiveRecommendation(rec)
+            },
             onRunPlaybook = runPlaybook,
             onAddPlaybook = viewModel::addPlaybook,
             onDeletePlaybook = viewModel::deletePlaybook,
+            onOpenScenarioLibrary = {
+                showPlaybooksDialog = false
+                scenarioLibraryInitialTab = ScenarioLibraryTab.PLAYBOOKS
+            },
             onDismiss = { showPlaybooksDialog = false }
+        )
+    }
+    scenarioLibraryInitialTab?.let { startTab ->
+        ScenarioLibraryDialog(
+            initialTab = startTab,
+            installedPlaybookIds = state.playbooks.map { it.id }.toSet(),
+            savedMacroIds = state.macros.map { it.id }.toSet(),
+            onRunPlaybook = { pb ->
+                scenarioLibraryInitialTab = null
+                runPlaybook(pb)
+                showPlaybooksDialog = true
+            },
+            onInstallPlaybook = viewModel::addPlaybook,
+            onInstallAllPlaybooks = { viewModel.installScenarioPlaybooks(null) },
+            onLoadScriptToTerminal = viewModel::loadCommandScriptToTerminal,
+            onSaveScriptAsMacro = viewModel::saveCommandScriptAsMacro,
+            onNotify = viewModel::showBanner,
+            onDismiss = { scenarioLibraryInitialTab = null }
         )
     }
     if (showProvidersDialog && omniViewModel != null && omniState != null) {
@@ -1147,6 +1409,43 @@ fun CommandCenterScreen(
             onPollIntervalChange = viewModel::setPollInterval,
             onDisconnect = viewModel::disconnectServer,
             onClearTokens = viewModel::clearSavedTokens
+        )
+    }
+    if (showSwarmDialog && omniViewModel != null && omniState != null) {
+        com.example.ui.screens.MultiAgentSwarmDialog(
+            swarmState = swarmState,
+            activeProvider = omniState.activeProvider,
+            configuredProviders = omniState.configuredProviders,
+            onLaunchSwarm = omniViewModel::launchSwarm,
+            onCancelWorker = omniViewModel::cancelSwarmWorker,
+            onStopAll = omniViewModel::cancelAllSwarm,
+            onSaveSynthesisToVault = { title, body ->
+                omniViewModel.saveNote(
+                    existingId = null,
+                    title = title,
+                    body = body,
+                    tagsRaw = "swarm, synthesis",
+                    departmentCode = omniState.abacProfile?.departmentCode ?: "OPS",
+                    clearance = SecurityClearance.fromWire(omniState.abacProfile?.securityClearance),
+                    source = "swarm"
+                )
+            },
+            onQueueSuggestedCommand = viewModel::queueSuggestedCommand,
+            onApplySkill = { skill ->
+                omniViewModel.applySkillPreset(skill)
+                viewModel.selectTab(CommandTab.CHAT)
+            },
+            onDismiss = { showSwarmDialog = false }
+        )
+    }
+    if (showFleetDialog) {
+        com.example.ui.screens.FleetFanOutDialog(
+            profiles = state.serverProfiles,
+            activeHost = state.serverConfig.host,
+            isRunning = state.isFleetRunning,
+            results = state.fleetResults,
+            onRunSweep = viewModel::runFleetDiagnosticSweep,
+            onDismiss = { showFleetDialog = false }
         )
     }
 }

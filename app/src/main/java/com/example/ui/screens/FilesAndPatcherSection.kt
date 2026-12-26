@@ -67,10 +67,16 @@ fun FilesAndPatcherSection(
     onRemoveReplacement: (Int) -> Unit,
     onUpdateReplacement: (Int, String?, String?) -> Unit,
     onApplyPatch: () -> Unit,
+    onStageFindingFix: ((String, String) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val c = CommandColors
     val pathError = TailscaleSecurity.validateRelativeWorkspacePath(workspacePath)
+    val parsedFindings = androidx.compose.runtime.remember(workspaceContent) {
+        if (com.example.domain.SecurityFindingsParser.looksLikeSecurityOutput(workspaceContent)) {
+            com.example.domain.SecurityFindingsParser.parseFindings(workspaceContent)
+        } else emptyList()
+    }
 
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -102,6 +108,60 @@ fun FilesAndPatcherSection(
                     .fillMaxWidth()
                     .testTag("workspace_path_input")
             )
+            Spacer(modifier = Modifier.height(6.dp))
+            androidx.compose.foundation.lazy.LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                val quickPaths = listOf("README.md", "package.json", "Dockerfile", "docker-compose.yml", "sarif.json", "sbom.cdx.json")
+                items(quickPaths.size) { idx ->
+                    val qp = quickPaths[idx]
+                    androidx.compose.material3.FilterChip(
+                        selected = workspacePath == qp,
+                        onClick = { onPathChange(qp) },
+                        label = { Text(qp) }
+                    )
+                }
+            }
+            if (parsedFindings.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(c.surfaceInset)
+                        .border(1.dp, c.warn, RoundedCornerShape(8.dp))
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = "Parsed ${parsedFindings.size} SARIF / CVE / SBOM Finding(s)",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                        color = c.warn,
+                        modifier = Modifier.testTag("files_parsed_findings_header")
+                    )
+                    parsedFindings.take(6).forEach { f ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "[${f.severity.label}] ${f.ruleOrCve} · ${f.filePath}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = c.textPrimary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (f.remediation.isNotBlank() && onStageFindingFix != null) {
+                                androidx.compose.material3.TextButton(
+                                    onClick = { onStageFindingFix(f.snippet.ifBlank { f.ruleOrCve }, f.remediation) }
+                                ) {
+                                    Text("Stage Fix", color = c.accent)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             Spacer(modifier = Modifier.height(8.dp))
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),

@@ -2,6 +2,7 @@ package com.example.domain
 
 import com.example.model.GraphNode
 import com.example.model.VaultNote
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.ln
 import kotlin.math.sqrt
 
@@ -20,8 +21,8 @@ data class VaultConflictHint(
 )
 
 /**
- * Pure Kotlin TF-IDF cosine-similarity retriever for RAG context grounding,
- * bi-directional [[Entity]] wiki-link extraction, and lightweight conflict detection.
+ * Pure Kotlin cached hybrid BM25 + TF-IDF cosine retriever with DevOps/SecOps synonym
+ * expansion, bi-directional [[Entity]] wiki-link extraction, and conflict detection.
  */
 object SemanticRagEngine {
     private val TOKEN_REGEX = Regex("""[a-zA-Z0-9_]{3,}""")
@@ -34,6 +35,43 @@ object SemanticRagEngine {
     private val NEGATION_TERMS = listOf("disable", "never", "block", "remove", "off", "deny", "avoid")
     private val POSITIVE_TERMS = listOf("enable", "always", "allow", "require", "keep", "must")
 
+    private val SYNONYM_CLUSTERS: List<Set<String>> = listOf(
+        setOf("latency", "rtt", "ping", "slow", "delay", "tailscale", "tailnet"),
+        setOf("secret", "token", "credential", "apikey", "key", "password", "auth"),
+        setOf("container", "docker", "kubernetes", "k8s", "pod", "kubescape"),
+        setOf("firewall", "acl", "iptables", "ufw", "port", "socket", "ingress", "egress"),
+        setOf("backup", "snapshot", "restore", "usb", "archive", "zlib", "saf"),
+        setOf("vulnerability", "vuln", "cve", "sarif", "semgrep", "trivy", "audit", "sast"),
+        setOf("bluetooth", "ble", "gatt", "rfcomm", "hci", "peripheral"),
+        setOf("nfc", "ndef", "tag", "rfid", "reader", "dispatch")
+    )
+
+    private val SYNONYM_LOOKUP: Map<String, Set<String>> = buildMap {
+        SYNONYM_CLUSTERS.forEach { cluster ->
+            cluster.forEach { term -> put(term, cluster - term) }
+        }
+    }
+
+    private data class IndexedDoc(
+        val tf: Map<String, Int>,
+        val length: Int
+    )
+
+    private data class CachedRagIndex(
+        val notesRef: List<VaultNote>,
+        val nodesRef: List<GraphNode>,
+        val notesCount: Int,
+        val nodesCount: Int,
+        val notesVersionHash: Int,
+        val nodesVersionHash: Int,
+        val noteDocs: List<IndexedDoc>,
+        val nodeDocs: List<IndexedDoc>,
+        val idfMap: Map<String, Double>,
+        val avgDocLen: Double
+    )
+
+    private val cachedIndex = AtomicReference<CachedRagIndex?>(null)
+
     fun retrieve(
         query: String,
         notes: List<VaultNote>,
@@ -44,29 +82,25 @@ object SemanticRagEngine {
         if (query.isBlank() || (notes.isEmpty() && nodes.isEmpty())) {
             return RagMatchResult(emptyList(), emptyList(), "", emptyList())
         }
-        val queryTokens = tokenize(query)
-        val corpus = notes.map { tokenize("${it.title} ${it.body} ${it.tags.joinToString(" ")}") } +
-            nodes.map { tokenize("${it.label} ${it.entityType} ${it.description}") }
-        val df = mutableMapOf<String, Int>()
-        corpus.forEach { doc -> doc.distinct().forEach { term -> df[term] = (df[term] ?: 0) + 1 } }
-        val docCount = corpus.size.coerceAtLeast(1).toDouble()
-
-        val idf: (String) -> Double = { term ->
-            ln((docCount + 1.0) / ((df[term] ?: 0) + 1.0)) + 1.0
+        val index = getOrBuildIndex(notes, nodes)
+        val rawTokens = tokenize(query)
+        if (rawTokens.isEmpty()) {
+            return RagMatchResult(emptyList(), emptyList(), "", emptyList())
         }
+        val expandedWeights = buildQueryWeights(rawTokens)
+        val defaultIdf = ln((index.notesCount + index.nodesCount).coerceAtLeast(1) + 1.0) + 1.0
 
         val scoredNotes = notes.mapIndexed { idx, note ->
-            note to cosineSimilarity(queryTokens, corpus[idx], idf)
-        }.sortedByDescending { it.second }
-            .filter { it.second > 0.0 || queryTokens.isEmpty() }
+            note to hybridScore(expandedWeights, index.noteDocs[idx], index.idfMap, defaultIdf, index.avgDocLen)
+        }.filter { it.second > 0.0 }
+            .sortedByDescending { it.second }
             .take(topNotes)
             .map { it.first }
 
-        val nodeOffset = notes.size
         val scoredNodes = nodes.mapIndexed { idx, node ->
-            node to cosineSimilarity(queryTokens, corpus[nodeOffset + idx], idf)
-        }.sortedByDescending { it.second }
-            .filter { it.second > 0.0 || queryTokens.isEmpty() }
+            node to hybridScore(expandedWeights, index.nodeDocs[idx], index.idfMap, defaultIdf, index.avgDocLen)
+        }.filter { it.second > 0.0 }
+            .sortedByDescending { it.second }
             .take(topNodes)
             .map { it.first }
 
@@ -76,19 +110,82 @@ object SemanticRagEngine {
         }
         val context = buildString {
             if (scoredNotes.isNotEmpty()) {
-                appendLine("[Notes Vault · TF-IDF]")
+                appendLine("[Notes Vault · Hybrid BM25/TF-IDF]")
                 scoredNotes.forEach { n ->
                     appendLine("- ${n.title} [${n.departmentCode}]: ${n.body.take(300).replace("\n", " ")}")
                 }
             }
             if (scoredNodes.isNotEmpty()) {
-                appendLine("[Knowledge Graph · TF-IDF]")
+                appendLine("[Knowledge Graph · Hybrid BM25/TF-IDF]")
                 scoredNodes.forEach { g ->
                     appendLine("- ${g.label} (${g.entityType}): ${g.description.take(180)}")
                 }
             }
         }.trim()
         return RagMatchResult(scoredNotes, scoredNodes, context, citations)
+    }
+
+    private fun getOrBuildIndex(notes: List<VaultNote>, nodes: List<GraphNode>): CachedRagIndex {
+        val notesHash = notes.hashCode()
+        val nodesHash = nodes.hashCode()
+        val existing = cachedIndex.get()
+        if (existing != null &&
+            (existing.notesRef === notes || (existing.notesCount == notes.size && existing.notesVersionHash == notesHash)) &&
+            (existing.nodesRef === nodes || (existing.nodesCount == nodes.size && existing.nodesVersionHash == nodesHash))
+        ) {
+            return existing
+        }
+
+        val noteDocs = notes.map { n ->
+            val tokens = tokenize("${n.title} ${n.body} ${n.tags.joinToString(" ")}")
+            IndexedDoc(tokens.groupingBy { it }.eachCount(), tokens.size.coerceAtLeast(1))
+        }
+        val nodeDocs = nodes.map { g ->
+            val tokens = tokenize("${g.label} ${g.entityType} ${g.description}")
+            IndexedDoc(tokens.groupingBy { it }.eachCount(), tokens.size.coerceAtLeast(1))
+        }
+
+        val allDocs = noteDocs + nodeDocs
+        val df = HashMap<String, Int>(allDocs.size * 8 + 16)
+        var totalLen = 0L
+        allDocs.forEach { doc ->
+            totalLen += doc.length
+            doc.tf.keys.forEach { term -> df[term] = (df[term] ?: 0) + 1 }
+        }
+        val docCount = allDocs.size.coerceAtLeast(1).toDouble()
+        val avgDocLen = (totalLen.toDouble() / docCount).coerceAtLeast(1.0)
+        val idfMap = HashMap<String, Double>(df.size)
+        df.forEach { (term, count) ->
+            idfMap[term] = ln((docCount + 1.0) / (count + 1.0)) + 1.0
+        }
+
+        val built = CachedRagIndex(
+            notesRef = notes,
+            nodesRef = nodes,
+            notesCount = notes.size,
+            nodesCount = nodes.size,
+            notesVersionHash = notesHash,
+            nodesVersionHash = nodesHash,
+            noteDocs = noteDocs,
+            nodeDocs = nodeDocs,
+            idfMap = idfMap,
+            avgDocLen = avgDocLen
+        )
+        cachedIndex.set(built)
+        return built
+    }
+
+    private fun buildQueryWeights(rawTokens: List<String>): Map<String, Double> {
+        val weights = LinkedHashMap<String, Double>()
+        rawTokens.forEach { tok ->
+            weights[tok] = (weights[tok] ?: 0.0) + 1.0
+            SYNONYM_LOOKUP[tok]?.forEach { syn ->
+                if (syn !in weights) {
+                    weights[syn] = 0.55
+                }
+            }
+        }
+        return weights
     }
 
     fun extractWikiLinks(text: String): List<String> =
@@ -139,23 +236,38 @@ object SemanticRagEngine {
             .filter { it !in STOP_WORDS }
             .toList()
 
-    private fun cosineSimilarity(
-        a: List<String>,
-        b: List<String>,
-        idf: (String) -> Double
+    private fun hybridScore(
+        queryWeights: Map<String, Double>,
+        doc: IndexedDoc,
+        idfMap: Map<String, Double>,
+        defaultIdf: Double,
+        avgDocLen: Double
     ): Double {
-        if (a.isEmpty() || b.isEmpty()) return 0.0
-        val tfA = a.groupingBy { it }.eachCount()
-        val tfB = b.groupingBy { it }.eachCount()
-        val shared = tfA.keys.intersect(tfB.keys)
-        if (shared.isEmpty()) return 0.0
+        if (queryWeights.isEmpty() || doc.tf.isEmpty()) return 0.0
+        val k1 = 1.2
+        val b = 0.75
+        val lenNorm = 1.0 - b + b * (doc.length.toDouble() / avgDocLen)
+
+        var bm25 = 0.0
         var dot = 0.0
-        for (term in shared) {
-            val w = idf(term)
-            dot += (tfA.getValue(term) * w) * (tfB.getValue(term) * w)
+        var qNormSq = 0.0
+        queryWeights.forEach { (term, qWeight) ->
+            val idf = idfMap[term] ?: defaultIdf
+            val qw = qWeight * idf
+            qNormSq += qw * qw
+            val tf = doc.tf[term] ?: 0
+            if (tf > 0) {
+                bm25 += qWeight * idf * ((tf * (k1 + 1.0)) / (tf + k1 * lenNorm))
+                dot += qw * (tf * idf)
+            }
         }
-        val normA = sqrt(tfA.entries.sumOf { (t, c) -> val v = c * idf(t); v * v })
-        val normB = sqrt(tfB.entries.sumOf { (t, c) -> val v = c * idf(t); v * v })
-        return if (normA == 0.0 || normB == 0.0) 0.0 else dot / (normA * normB)
+        if (bm25 == 0.0) return 0.0
+        var dNormSq = 0.0
+        doc.tf.forEach { (term, tf) ->
+            val w = tf * (idfMap[term] ?: defaultIdf)
+            dNormSq += w * w
+        }
+        val cosine = if (qNormSq > 0.0 && dNormSq > 0.0) dot / (sqrt(qNormSq) * sqrt(dNormSq)) else 0.0
+        return bm25 * 0.7 + cosine * 0.3
     }
 }

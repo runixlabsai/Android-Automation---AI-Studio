@@ -24,6 +24,9 @@ object CommandPaletteHelper {
         onOpenZlibInspector: () -> Unit,
         onExportLogsZlib: () -> Unit,
         onOpenPlaybooks: () -> Unit = {},
+        onOpenScenarioLibrary: () -> Unit = {},
+        onOpenSwarmHub: () -> Unit = {},
+        onOpenFleetFanOut: () -> Unit = {},
         onSelectVaultSubTab: (VaultSubTab) -> Unit = { omniViewModel?.selectSubTab(it) },
         onRequestSignIn: () -> Unit
     ): List<PaletteAction> = buildList {
@@ -38,11 +41,22 @@ object CommandPaletteHelper {
         add(PaletteAction("nav_io", "Network, USB & Backups", "Connections, drives & scheduled backups", "", "Automation") {
             viewModel.selectTab(CommandTab.VAULT); onSelectVaultSubTab(VaultSubTab.IO)
         })
-        add(PaletteAction("act_rescan_io", "Rescan Network & USB", "Refresh active transport, drives & USB devices", "", "Automation") {
+        add(PaletteAction("act_rescan_io", "Rescan Hardware (Net/USB/BT/NFC)", "Refresh transports, USB, Bluetooth & NFC state", "", "Automation") {
             viewModel.refreshHardwareSnapshot()
-            viewModel.showBanner("Rescanned network services, USB devices, and storage volumes.")
+            viewModel.showBanner("Rescanned network services, USB, Bluetooth & NFC radios.")
         })
+        add(PaletteAction("act_bt_scan", "Bluetooth & BLE Scan", "Discover low-energy Bluetooth peripherals", "", "Automation") {
+            viewModel.selectTab(CommandTab.VAULT); onSelectVaultSubTab(VaultSubTab.IO)
+            viewModel.scanBluetoothLe()
+        })
+        add(PaletteAction("act_nfc_reader", "Toggle NFC Reader Mode", "Arm or disarm live NFC tag tap automation", "", "Automation") {
+            val cur = viewModel.uiState.value.hardwareSnapshot.nfc.readerModeActive
+            viewModel.setNfcReaderModeActive(!cur)
+            viewModel.selectTab(CommandTab.VAULT); onSelectVaultSubTab(VaultSubTab.IO)
+        })
+        add(PaletteAction("act_fleet_fanout", "Tailscale Fleet Fan-Out", "Concurrent diagnostics across all saved hosts", "", "Governance", onOpenFleetFanOut))
         add(PaletteAction("act_playbooks", "Workflow Playbooks", "Multi-step diagnostic & AI automations", "", "Automation", onOpenPlaybooks))
+        add(PaletteAction("act_scenario_lib", "Scenario Playbook & Script Library", "24 playbooks & 52 component command scripts", "", "Automation", onOpenScenarioLibrary))
         add(PaletteAction("nav_jobs", "Governance Terminal", "Diagnostics, macros & approvals", "", "Governance") { viewModel.selectTab(CommandTab.JOBS) })
         add(PaletteAction("nav_files", "Workspace & Patcher", "Diff preview & exact replacements", "", "Files") { viewModel.selectTab(CommandTab.FILES) })
         add(PaletteAction("act_compress_logs", "Archive Logs (ZLIB DEFLATE)", "Lossless compressed export", "Ctrl+Shift+E", "Compression", onExportLogsZlib))
@@ -51,6 +65,7 @@ object CommandPaletteHelper {
         add(PaletteAction("act_settings", "Server Settings", "Tailscale profiles & background monitor", "", "Config") { viewModel.openSettingsDialog(true) })
 
         if (omniViewModel != null && omniState != null) {
+            add(PaletteAction("act_swarm", "Multi-Agent Parallel Swarm", "Run simultaneous specialist subtasks + Critic", "", "AI", onOpenSwarmHub))
             add(PaletteAction("nav_notes", "Open Notes Vault", "Cloud-synced notes", "Ctrl+Shift+N", "Vault") {
                 viewModel.selectTab(CommandTab.VAULT); omniViewModel.selectSubTab(VaultSubTab.NOTES)
             })

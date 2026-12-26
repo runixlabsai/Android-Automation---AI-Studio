@@ -49,6 +49,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -61,6 +63,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.domain.CryptoSecurityHelper
 import com.example.domain.PiiMasker
 import com.example.model.AgentPersona
 import com.example.model.AiProvider
@@ -69,17 +72,24 @@ import android.Manifest
 import android.app.Activity
 import android.speech.RecognizerIntent
 import android.speech.tts.TextToSpeech
+import androidx.compose.material.icons.automirrored.outlined.CompareArrows
+import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material.icons.outlined.Add
-import androidx.compose.material.icons.outlined.CompareArrows
+import androidx.compose.material.icons.outlined.Compress
+import androidx.compose.material.icons.outlined.Hub
 import androidx.compose.material.icons.outlined.Mic
-import androidx.compose.material.icons.outlined.VolumeUp
+import androidx.compose.material.icons.outlined.Security
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.text.font.FontFamily
+import com.example.domain.SecretScanFinding
 import com.example.model.ArenaReply
 import com.example.model.ChatThread
+import com.example.model.PendingMcpToolCall
 import com.example.model.PromptTemplate
 import com.example.ui.components.BadgeTone
 import com.example.ui.components.CommandCardSurface
@@ -138,6 +148,17 @@ fun UnifiedChatSection(
     onSelectThread: (String) -> Unit = {},
     onDeleteThread: (String) -> Unit = {},
     onSelectPromptTemplate: (String) -> Unit = {},
+    activeThreadSummary: String = "",
+    threadTokenEstimate: Int = 0,
+    isCompacting: Boolean = false,
+    onCompactThread: () -> Unit = {},
+    mcpToolCallingEnabled: Boolean = true,
+    pendingMcpToolCalls: List<PendingMcpToolCall> = emptyList(),
+    onToggleMcpToolCalling: (Boolean) -> Unit = {},
+    onApprovePendingMcpTool: (String) -> Unit = {},
+    onDismissPendingMcpTool: (String) -> Unit = {},
+    onOpenSwarmHub: (() -> Unit)? = null,
+    secretFindings: List<SecretScanFinding>? = null,
     modifier: Modifier = Modifier
 ) {
     val c = CommandColors
@@ -297,13 +318,54 @@ fun UnifiedChatSection(
                             FilterChip(
                                 selected = activeThreadId == t.id,
                                 onClick = { onSelectThread(t.id) },
-                                label = { Text(t.title) }
+                                label = { Text(t.title) },
+                                trailingIcon = if (threads.size > 1 && t.id != "thread_main") {
+                                    {
+                                        IconButton(onClick = { onDeleteThread(t.id) }) {
+                                            Icon(Icons.Outlined.Close, contentDescription = "Delete thread ${t.title}", modifier = Modifier.size(14.dp))
+                                        }
+                                    }
+                                } else null
                             )
                         }
                         IconButton(onClick = { onCreateThread("Thread ${threads.size + 1}") }) {
                             Icon(Icons.Outlined.Add, contentDescription = "New chat thread", tint = c.accent)
                         }
                     }
+                }
+
+                // Per-thread Context Budget & Auto-Compaction Meter
+                val budgetProgress = (threadTokenEstimate / 6000f).coerceIn(0f, 1f)
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Thread Context: ~$threadTokenEstimate / 6,000 tok${if (activeThreadSummary.isNotBlank()) " · Memory active" else ""}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (budgetProgress > 0.75f) c.warn else c.textSecondary
+                        )
+                        if (messages.size >= 4) {
+                            OutlinedButton(
+                                onClick = onCompactThread,
+                                enabled = !isCompacting && !isStreaming,
+                                border = BorderStroke(1.dp, c.accent),
+                                modifier = Modifier.testTag("chat_compact_thread_button")
+                            ) {
+                                Icon(Icons.Outlined.Compress, contentDescription = null, modifier = Modifier.size(14.dp), tint = c.accent)
+                                Spacer(modifier = Modifier.size(4.dp))
+                                Text(if (isCompacting) "Compacting..." else "Compact", color = c.accent, style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                    LinearProgressIndicator(
+                        progress = { budgetProgress },
+                        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(4.dp)),
+                        color = if (budgetProgress > 0.75f) c.warn else c.accent,
+                        trackColor = c.bg
+                    )
                 }
 
                 FlowRow(
@@ -316,6 +378,13 @@ fun UnifiedChatSection(
                         label = { Text("RAG ($noteCount notes · $nodeCount nodes)") }
                     )
                     FilterChip(
+                        selected = mcpToolCallingEnabled,
+                        onClick = { onToggleMcpToolCalling(!mcpToolCallingEnabled) },
+                        leadingIcon = { Icon(Icons.Outlined.Hub, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                        label = { Text("MCP Tools") },
+                        modifier = Modifier.testTag("chat_mcp_tools_toggle")
+                    )
+                    FilterChip(
                         selected = piiMaskEnabled,
                         onClick = { onTogglePii(!piiMaskEnabled) },
                         label = { Text("Mask PII") }
@@ -323,15 +392,27 @@ fun UnifiedChatSection(
                     FilterChip(
                         selected = arenaMode,
                         onClick = { onToggleArenaMode(!arenaMode) },
-                        leadingIcon = { Icon(Icons.Outlined.CompareArrows, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                        leadingIcon = { Icon(Icons.AutoMirrored.Outlined.CompareArrows, contentDescription = null, modifier = Modifier.size(16.dp)) },
                         label = { Text("Arena Compare") },
                         modifier = Modifier.testTag("chat_arena_toggle")
                     )
+                    if (onOpenSwarmHub != null) {
+                        OutlinedButton(
+                            onClick = onOpenSwarmHub,
+                            border = BorderStroke(1.dp, c.accent),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.testTag("chat_open_swarm_button")
+                        ) {
+                            Icon(Icons.Outlined.Hub, contentDescription = null, modifier = Modifier.size(15.dp), tint = c.accent)
+                            Spacer(modifier = Modifier.size(4.dp))
+                            Text("Parallel Swarm", color = c.accent)
+                        }
+                    }
                     if (messages.isNotEmpty()) {
                         IconButton(onClick = onClearHistory) {
                             Icon(
                                 imageVector = Icons.Outlined.DeleteSweep,
-                                contentDescription = "Clear chat history",
+                                contentDescription = "Clear thread history",
                                 tint = c.textMuted
                             )
                         }
@@ -419,6 +500,38 @@ fun UnifiedChatSection(
                     }
                 }
 
+                val resolvedSecretFindings = secretFindings ?: remember(chatInput, piiMaskEnabled) {
+                    if (!piiMaskEnabled && chatInput.isNotBlank()) CryptoSecurityHelper.scanForSecrets(chatInput) else emptyList()
+                }
+                if (resolvedSecretFindings.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(c.riskContainer)
+                            .border(1.dp, c.risk, RoundedCornerShape(8.dp))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Outlined.Security, contentDescription = null, tint = c.risk, modifier = Modifier.size(16.dp))
+                            Text(
+                                "Detected ${resolvedSecretFindings.size} secret/token (${resolvedSecretFindings.first().label}) while PII Mask is OFF!",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = c.textPrimary
+                            )
+                        }
+                        TextButton(onClick = { onTogglePii(true) }, modifier = Modifier.testTag("secret_hygiene_enable_mask")) {
+                            Text("Enable Mask", color = c.safe, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+
                 OutlinedTextField(
                     value = chatInput,
                     onValueChange = onInputChange,
@@ -495,6 +608,7 @@ fun UnifiedChatSection(
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Arena Comparison (${arenaReplies.size})", style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold), color = c.accent)
                 arenaReplies.forEach { reply ->
+                    key(reply.provider.id) {
                     CommandCardSurface(accentColor = if (reply.error == null) c.safe else c.risk) {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Row(
@@ -521,6 +635,72 @@ fun UnifiedChatSection(
                             )
                         }
                     }
+                    }
+                }
+            }
+        }
+
+        if (pendingMcpToolCalls.isNotEmpty()) {
+            pendingMcpToolCalls.forEach { call ->
+                key(call.id) {
+                CommandCardSurface(accentColor = c.warn, highlightBorder = true) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "Approve Mutating MCP Tool Call",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                color = c.warn
+                            )
+                            StatusBadgePill("APPROVAL REQUIRED", BadgeTone.WARN)
+                        }
+                        Text(
+                            "${call.componentName} → ${call.toolName}",
+                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace),
+                            color = c.textPrimary
+                        )
+                        Text(
+                            "Args: ${call.argsJson}",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            color = c.textSecondary
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = { onApprovePendingMcpTool(call.id) },
+                                colors = ButtonDefaults.buttonColors(containerColor = c.safe, contentColor = c.bg),
+                                modifier = Modifier.testTag("mcp_pending_approve_${call.id}")
+                            ) {
+                                Text("Approve & Execute", fontWeight = FontWeight.Bold)
+                            }
+                            OutlinedButton(
+                                onClick = { onDismissPendingMcpTool(call.id) },
+                                border = BorderStroke(1.dp, c.border)
+                            ) {
+                                Text("Dismiss", color = c.textSecondary)
+                            }
+                        }
+                    }
+                }
+                }
+            }
+        }
+
+        if (activeThreadSummary.isNotBlank()) {
+            CommandCardSurface(accentColor = c.border) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        "Compacted Thread Memory",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                        color = c.accent
+                    )
+                    Text(
+                        activeThreadSummary,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = c.textSecondary
+                    )
                 }
             }
         }
@@ -553,7 +733,8 @@ fun UnifiedChatSection(
             }
         } else {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                messages.takeLast(24).reversed().forEach { msg ->
+                messages.takeLast(24).reversed().forEachIndexed { idx, msg ->
+                    key(msg.id.ifBlank { "${msg.role}_${idx}_${msg.content.hashCode()}" }) {
                     val isModel = msg.role == "model"
                     val citations = if (isModel) citationsByMessageKey[msg.content.trim().take(48)].orEmpty() else emptyList()
                     Column(
@@ -613,7 +794,7 @@ fun UnifiedChatSection(
                                         }
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Outlined.VolumeUp,
+                                            imageVector = Icons.AutoMirrored.Outlined.VolumeUp,
                                             contentDescription = "Read reply aloud",
                                             tint = c.textMuted,
                                             modifier = Modifier.size(18.dp)
@@ -661,11 +842,18 @@ fun UnifiedChatSection(
                                         text = if (isUrl) "↗ $label" else label,
                                         tone = if (isUrl) BadgeTone.ACCENT else BadgeTone.NEUTRAL,
                                         modifier = if (isUrl) {
-                                            Modifier.clickable {
-                                                runCatching {
-                                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(cite)))
-                                                }.onFailure { onNotify("No browser available for citation link.") }
-                                            }
+                                            Modifier
+                                                .minimumInteractiveComponentSize()
+                                                .clickable {
+                                                    runCatching {
+                                                        val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(cite)).apply {
+                                                            if (context !is android.app.Activity) {
+                                                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                            }
+                                                        }
+                                                        context.startActivity(viewIntent)
+                                                    }.onFailure { onNotify("No browser available for citation link.") }
+                                                }
                                         } else Modifier
                                     )
                                 }
@@ -701,6 +889,7 @@ fun UnifiedChatSection(
                             }
                         }
                     }
+                    }
                 }
             }
         }
@@ -726,7 +915,10 @@ fun UnifiedChatSection(
                     OutlinedButton(
                         onClick = {
                             runCatching {
-                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://drive.google.com")))
+                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://drive.google.com")).apply {
+                                    if (context !is android.app.Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                context.startActivity(intent)
                             }.onFailure { onNotify("No browser/Drive app available.") }
                         },
                         border = BorderStroke(1.dp, c.border)
@@ -743,8 +935,9 @@ fun UnifiedChatSection(
                                     putExtra(CalendarContract.Events.TITLE, "OmniChat Hub Review")
                                     putExtra(
                                         CalendarContract.Events.DESCRIPTION,
-                                        latestReply.take(500).ifBlank { "Scheduled from Android Automation - AI Studio" }
+                                        latestReply.take(500).ifBlank { "Scheduled from Android Automation" }
                                     )
+                                    if (context !is android.app.Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                                 }
                                 context.startActivity(intent)
                             }.onFailure { onNotify("No calendar app available.") }
@@ -763,6 +956,7 @@ fun UnifiedChatSection(
                                     data = Uri.parse("mailto:")
                                     putExtra(Intent.EXTRA_SUBJECT, "OmniChat Hub Brief")
                                     putExtra(Intent.EXTRA_TEXT, body.take(1500))
+                                    if (context !is android.app.Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                                 }
                                 context.startActivity(intent)
                             }.onFailure { onNotify("No email client available.") }
