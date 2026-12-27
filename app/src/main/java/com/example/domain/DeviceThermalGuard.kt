@@ -6,13 +6,11 @@ import android.content.IntentFilter
 import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
-import android.os.PowerManager.THERMAL_STATUS_MODERATE
-import android.os.PowerManager.THERMAL_STATUS_SEVERE
-import android.os.PowerManager.THERMAL_STATUS_CRITICAL
 
 /**
- * Enterprise safety guard checking device battery level and thermal throttle status
- * before heavy background workers (backups, continuous polling, swarms) execute.
+ * Checks device battery level, charging state, power-save mode, and thermal throttle status
+ * so background workers (backups, continuous polling, fleet sweeps, swarms) automatically defer
+ * heavy operations when the device is overheating or running low on battery.
  */
 object DeviceThermalGuard {
 
@@ -22,13 +20,14 @@ object DeviceThermalGuard {
         val thermalStatus: Int,
         val isPowerSaveMode: Boolean,
         val shouldThrottleHeavyTasks: Boolean,
+        val thermalLabel: String,
         val reason: String
     )
 
     fun inspectHealth(context: Context): DeviceHealthStatus {
         val appCtx = context.applicationContext
         val pm = runCatching { appCtx.getSystemService(PowerManager::class.java) }.getOrNull()
-        val isPowerSave = pm?.isPowerSaveMode == false // default false
+        val isPowerSave = pm?.isPowerSaveMode == true
 
         val thermal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             pm?.currentThermalStatus ?: PowerManager.THERMAL_STATUS_NONE
@@ -47,23 +46,56 @@ object DeviceThermalGuard {
         val status = batteryStatus?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: BatteryManager.BATTERY_STATUS_UNKNOWN
         val charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
 
-        val thermalThrottled = thermal >= THERMAL_STATUS_MODERATE
-        val lowBatteryThrottled = pct < 15 && !charging
+        return evaluateStatus(
+            batteryPercent = pct,
+            isCharging = charging,
+            thermalStatus = thermal,
+            isPowerSaveMode = isPowerSave
+        )
+    }
 
-        val throttle = thermalThrottled || lowBatteryThrottled
+    /**
+     * Pure evaluator so thermal/battery/power-save throttling logic is deterministically testable.
+     */
+    fun evaluateStatus(
+        batteryPercent: Int,
+        isCharging: Boolean,
+        thermalStatus: Int,
+        isPowerSaveMode: Boolean
+    ): DeviceHealthStatus {
+        val pct = batteryPercent.coerceIn(0, 100)
+        val thermalLabel = when (thermalStatus) {
+            PowerManager.THERMAL_STATUS_NONE -> "Nominal"
+            PowerManager.THERMAL_STATUS_LIGHT -> "Light"
+            PowerManager.THERMAL_STATUS_MODERATE -> "Moderate"
+            PowerManager.THERMAL_STATUS_SEVERE -> "Severe"
+            PowerManager.THERMAL_STATUS_CRITICAL -> "Critical"
+            PowerManager.THERMAL_STATUS_EMERGENCY -> "Emergency"
+            PowerManager.THERMAL_STATUS_SHUTDOWN -> "Shutdown"
+            else -> "Status $thermalStatus"
+        }
+        val thermalThrottled = thermalStatus >= PowerManager.THERMAL_STATUS_MODERATE
+        val lowBatteryThrottled = pct < LOW_BATTERY_THRESHOLD_PCT && !isCharging
+        val powerSaveThrottled = isPowerSaveMode && !isCharging
+
+        val throttle = thermalThrottled || lowBatteryThrottled || powerSaveThrottled
         val reason = buildString {
-            if (thermalThrottled) append("Thermal throttle active (status $thermal). ")
+            if (thermalThrottled) append("Thermal throttle active ($thermalLabel). ")
             if (lowBatteryThrottled) append("Low battery ($pct%) and discharging. ")
-            if (isEmpty()) append("Device health optimal.")
+            if (powerSaveThrottled) append("Power Save mode active while discharging. ")
+            if (isEmpty()) append("Device health optimal for scheduled automation.")
         }.trim()
 
         return DeviceHealthStatus(
             batteryPercent = pct,
-            isCharging = charging,
-            thermalStatus = thermal,
-            isPowerSaveMode = isPowerSave,
+            isCharging = isCharging,
+            thermalStatus = thermalStatus,
+            isPowerSaveMode = isPowerSaveMode,
             shouldThrottleHeavyTasks = throttle,
+            thermalLabel = thermalLabel,
             reason = reason
         )
     }
+
+    const val LOW_BATTERY_THRESHOLD_PCT = 15
 }

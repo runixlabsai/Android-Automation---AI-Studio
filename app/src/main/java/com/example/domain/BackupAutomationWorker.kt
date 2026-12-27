@@ -32,6 +32,10 @@ class BackupAutomationWorker(
         val store = BackupAutomationStore(applicationContext)
         val settings = store.loadSettings()
         val targetFilter = inputData.getString(KEY_TARGET_ID)?.trim().orEmpty()
+        val health = DeviceThermalGuard.inspectHealth(applicationContext)
+        if (targetFilter.isEmpty() && health.shouldThrottleHeavyTasks && runAttemptCount < 2) {
+            return Result.retry()
+        }
         val allTargets = store.loadTargets()
         val targets = allTargets.filter { it.enabled && (targetFilter.isEmpty() || it.id == targetFilter) }
         if (targets.isEmpty()) return Result.success()

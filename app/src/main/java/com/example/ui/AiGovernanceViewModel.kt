@@ -53,7 +53,11 @@ data class AiGovernanceUiState(
     val lastCompiledPolicy: CompiledAutomationPolicy? = null,
     val lastSafetyEval: SafetyEvalSuiteReport? = null,
     val chaosSimulationResult: com.example.domain.ChaosSimulationResult? = null,
-    val deviceHealth: com.example.domain.DeviceThermalGuard.DeviceHealthStatus? = null
+    val deviceHealth: com.example.domain.DeviceThermalGuard.DeviceHealthStatus? = null,
+    val fleetQuorumReport: com.example.domain.FleetQuorumReport? = null,
+    val vectorStats: com.example.data.EncryptedVectorIndexStats? = null,
+    val vectorHits: List<com.example.data.VectorSearchHit> = emptyList(),
+    val merkleSummary: com.example.domain.MerkleAuditSummary? = null
 )
 
 /**
@@ -63,6 +67,8 @@ data class AiGovernanceUiState(
 class AiGovernanceViewModel(application: Application) : AndroidViewModel(application) {
 
     private val telemetryStore = AiGovernanceTelemetryStore(application)
+    private val vectorStore = com.example.data.EncryptedVectorIndexStore(application)
+    private val signedAuditStore = com.example.data.SignedAuditLogStore(application)
     private val geminiService = GeminiGovernanceService(telemetryStore)
     private val mcpClient = McpClient()
 
@@ -288,8 +294,12 @@ class AiGovernanceViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
-    fun runChaosSimulation(fault: com.example.domain.ChaosFaultType) {
-        val result = com.example.domain.ChaosSimulatorEngine.simulateFault(fault, null)
+    fun runChaosSimulation(
+        fault: com.example.domain.ChaosFaultType,
+        playbook: com.example.model.WorkflowPlaybook? = null,
+        triggerRules: List<com.example.model.AutomationTriggerRule> = emptyList()
+    ) {
+        val result = com.example.domain.ChaosSimulatorEngine.simulateFault(fault, playbook, triggerRules)
         _uiState.update {
             it.copy(
                 chaosSimulationResult = result,
@@ -303,8 +313,109 @@ class AiGovernanceViewModel(application: Application) : AndroidViewModel(applica
         _uiState.update {
             it.copy(
                 deviceHealth = health,
-                statusMessage = "Device health checked: battery ${health.batteryPercent}%, thermal status ${health.thermalStatus}."
+                statusMessage = "Battery ${health.batteryPercent}% · Thermal ${health.thermalLabel}${if (health.shouldThrottleHeavyTasks) " (throttling active)" else ""}."
             )
+        }
+    }
+
+    fun probeFleetQuorum(
+        profiles: List<com.example.model.ServerProfile>,
+        policy: com.example.domain.QuorumPolicy
+    ) {
+        launchTask("Probing fleet mesh quorum…") {
+            val report = com.example.domain.FleetMeshQuorumEngine.probeFleetQuorum(profiles, policy)
+            _uiState.update {
+                it.copy(
+                    fleetQuorumReport = report,
+                    statusMessage = "Fleet quorum: ${report.healthyNodes}/${report.totalNodes} reachable (${if (report.quorumReached) "reached" else "not reached"})."
+                )
+            }
+        }
+    }
+
+    fun rebuildEncryptedVectorIndex(
+        notes: List<com.example.model.VaultNote>,
+        nodes: List<com.example.model.GraphNode>,
+        playbooks: List<com.example.model.WorkflowPlaybook>
+    ) {
+        launchTask("Encrypting local semantic vector index…") {
+            val stats = withContext(Dispatchers.IO) {
+                val items = buildList {
+                    notes.forEach { n ->
+                        add(Triple("note_${n.id}", "Note", n.title to n.body))
+                    }
+                    nodes.forEach { g ->
+                        add(Triple("node_${g.id}", "Graph", g.label to g.description))
+                    }
+                    playbooks.forEach { p ->
+                        val stepText = p.steps.joinToString("; ") { it.label }
+                        add(Triple("pb_${p.id}", "Playbook", p.name to "${p.description} $stepText"))
+                    }
+                    signedAuditStore.loadRecentAuditEntries(60).forEachIndexed { idx, a ->
+                        add(Triple("audit_${a.time}_$idx", "Audit", a.event to a.summary))
+                    }
+                }
+                vectorStore.upsertDocuments(items)
+            }
+            _uiState.update {
+                it.copy(
+                    vectorStats = stats,
+                    statusMessage = "Indexed ${stats.indexedCount} encrypted vector doc(s) (${stats.dimensions}D)."
+                )
+            }
+        }
+    }
+
+    fun searchEncryptedVectorIndex(query: String) {
+        viewModelScope.launch {
+            val (stats, hits) = withContext(Dispatchers.IO) {
+                vectorStore.stats() to vectorStore.search(query, topK = 5)
+            }
+            _uiState.update {
+                it.copy(
+                    vectorStats = stats,
+                    vectorHits = hits,
+                    statusMessage = "Found ${hits.size} semantic match(es) locally."
+                )
+            }
+        }
+    }
+
+    fun verifyMerkleAuditRoot() {
+        viewModelScope.launch {
+            val summary = withContext(Dispatchers.IO) {
+                val records = signedAuditStore.loadAll()
+                val verification = signedAuditStore.verifyChain()
+                com.example.domain.MerkleAuditProofEngine.summarize(records, verification)
+            }
+            _uiState.update {
+                it.copy(
+                    merkleSummary = summary,
+                    statusMessage = "Merkle root ${summary.rootHash.take(12)}… (${summary.leafCount} leaves, proof ok: ${summary.proofVerified})."
+                )
+            }
+        }
+    }
+
+    fun exportMerkleProofBundle() {
+        launchTask("Generating verifiable Merkle proof bundle…") {
+            val (summary, json) = withContext(Dispatchers.IO) {
+                val records = signedAuditStore.loadAll()
+                val verification = signedAuditStore.verifyChain()
+                val sum = com.example.domain.MerkleAuditProofEngine.summarize(records, verification)
+                val payload = com.example.domain.MerkleAuditProofEngine.exportProofBundleJson(records, verification)
+                sum to payload
+            }
+            _uiState.update { it.copy(merkleSummary = summary) }
+            com.example.domain.IncidentBundleHelper.shareTextFile(
+                context = getApplication(),
+                fileName = "merkle-audit-proof-${summary.dateBucketUtc}.json",
+                content = json
+            ).onSuccess {
+                _uiState.update { it.copy(statusMessage = "Opened share sheet for Merkle audit proof bundle.") }
+            }.onFailure { err ->
+                _uiState.update { it.copy(errorMessage = "Could not export Merkle bundle: ${err.message}") }
+            }
         }
     }
 

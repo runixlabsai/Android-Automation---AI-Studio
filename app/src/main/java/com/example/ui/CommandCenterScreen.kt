@@ -139,6 +139,7 @@ import com.example.ui.screens.BatchExtractionSection
 import com.example.ui.screens.CommandPaletteDialog
 import com.example.ui.screens.ConnectionsAndBackupSection
 import com.example.ui.screens.DevWorkspaceSection
+import com.example.ui.screens.EvolutionOpsSection
 import com.example.ui.screens.FilesAndPatcherSection
 import com.example.ui.screens.JobsAndApprovalSection
 import com.example.ui.screens.KnowledgeGraphSection
@@ -960,67 +961,94 @@ fun CommandCenterScreen(
                                             val serverMcp = state.mcpComponents.firstOrNull {
                                                 it.id == com.example.model.McpBuiltIns.SERVER_COMMANDER_ID && it.endpointUrl.isNotBlank()
                                             }
-                                            AiGovernanceHubSection(
-                                                state = govState,
-                                                defaultDiagnosticText = state.lastDiagnostic?.let { "${it.command}\n${it.stdout}\n${it.stderr}".trim() }.orEmpty(),
-                                                defaultWorkspacePath = state.workspacePath,
-                                                hasConnectedMcp = serverMcp != null,
-                                                onRunIncidentTriage = {
-                                                    governanceViewModel.runIncidentTriage(viewModel.buildVerifiedIncidentBundleText())
-                                                },
-                                                onAssessCommandRisk = { cmd ->
-                                                    governanceViewModel.assessCommandRisk(cmd, "active host: ${state.serverConfig.host.ifBlank { "preview" }}")
-                                                },
-                                                onAdviseConnectivityAndDrift = {
-                                                    val memSummary = buildString {
-                                                        val mem = state.connectivityMemory
-                                                        appendLine("Quality: ${mem.currentPolicy.qualityTier.label} (${mem.currentPolicy.activeFailure.label})")
-                                                        appendLine("Transport: ${state.hardwareSnapshot.network.transportSignature}")
-                                                        appendLine("Auto-heal: ${mem.autoHealEnabled}, Recoveries: ${mem.totalRecoveriesLearned}/${mem.totalRemediationsRun}")
-                                                        mem.profiles.take(6).forEach { p ->
-                                                            appendLine("- ${p.signature}: score ${p.healthScore}/100, reliability ${p.reliabilityPercent}%, ewma ${p.ewmaLatencyMs.toInt()}ms")
+                                            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                                AiGovernanceHubSection(
+                                                    state = govState,
+                                                    defaultDiagnosticText = state.lastDiagnostic?.let { "${it.command}\n${it.stdout}\n${it.stderr}".trim() }.orEmpty(),
+                                                    defaultWorkspacePath = state.workspacePath,
+                                                    hasConnectedMcp = serverMcp != null,
+                                                    onRunIncidentTriage = {
+                                                        governanceViewModel.runIncidentTriage(viewModel.buildVerifiedIncidentBundleText())
+                                                    },
+                                                    onAssessCommandRisk = { cmd ->
+                                                        governanceViewModel.assessCommandRisk(cmd, "active host: ${state.serverConfig.host.ifBlank { "preview" }}")
+                                                    },
+                                                    onAdviseConnectivityAndDrift = {
+                                                        val memSummary = buildString {
+                                                            val mem = state.connectivityMemory
+                                                            appendLine("Quality: ${mem.currentPolicy.qualityTier.label} (${mem.currentPolicy.activeFailure.label})")
+                                                            appendLine("Transport: ${state.hardwareSnapshot.network.transportSignature}")
+                                                            appendLine("Auto-heal: ${mem.autoHealEnabled}, Recoveries: ${mem.totalRecoveriesLearned}/${mem.totalRemediationsRun}")
+                                                            mem.profiles.take(6).forEach { p ->
+                                                                appendLine("- ${p.signature}: score ${p.healthScore}/100, reliability ${p.reliabilityPercent}%, ewma ${p.ewmaLatencyMs.toInt()}ms")
+                                                            }
                                                         }
-                                                    }
-                                                    val driftText = state.baselines.values.joinToString("\n") { "- ${it.commandWireName} saved ${it.savedAt}" }
-                                                    governanceViewModel.adviseConnectivityAndDrift(memSummary, driftText)
-                                                },
-                                                onPlanReadOnlyProbes = { goal ->
-                                                    val ctxText = "Host: ${state.serverConfig.host.ifBlank { "preview" }}, Pending: ${state.pendingJobs.size}, Network: ${state.hardwareSnapshot.network.transportSignature}"
-                                                    governanceViewModel.planReadOnlyProbes(goal, ctxText)
-                                                },
-                                                onExecuteReadOnlyProbes = {
-                                                    governanceViewModel.executeApprovedReadOnlyPlan(
-                                                        component = serverMcp,
-                                                        secret = if (serverMcp != null) viewModel.loadMcpSecret(serverMcp.id) else ""
-                                                    )
-                                                },
-                                                onProposePatch = { errOrDiff ->
-                                                    governanceViewModel.proposePatch(state.workspaceContent, errOrDiff)
-                                                },
-                                                onStagePatch = { prop ->
-                                                    viewModel.stageAiPatchReplacements(prop.toReplacementPairs())
-                                                },
-                                                onDiagnoseImageUri = { uri, note ->
-                                                    governanceViewModel.diagnoseImageUri(uri, note)
-                                                },
-                                                onCompilePolicy = { nl ->
-                                                    governanceViewModel.compileAutomationPolicy(nl)
-                                                },
-                                                onInstallCompiledRule = { rule ->
-                                                    viewModel.addTriggerRule(rule)
-                                                    viewModel.showBanner("Installed AI-compiled rule '${rule.name}' (approval gated).")
-                                                },
-                                                onApplyRecommendedPoll = { secs ->
-                                                    viewModel.setPollInterval(secs)
-                                                    viewModel.showBanner("Applied recommended polling interval: ${secs}s.")
-                                                },
-                                                onQueueSafeCommand = { cmd ->
-                                                    viewModel.queueSuggestedCommand(cmd)
-                                                },
-                                                onRunSafetyEval = governanceViewModel::runSafetyRegressionSuite,
-                                                onClearTelemetry = governanceViewModel::clearTelemetry,
-                                                onDismissError = governanceViewModel::dismissError
-                                            )
+                                                        val driftText = state.baselines.values.joinToString("\n") { "- ${it.commandWireName} saved ${it.savedAt}" }
+                                                        governanceViewModel.adviseConnectivityAndDrift(memSummary, driftText)
+                                                    },
+                                                    onPlanReadOnlyProbes = { goal ->
+                                                        val ctxText = "Host: ${state.serverConfig.host.ifBlank { "preview" }}, Pending: ${state.pendingJobs.size}, Network: ${state.hardwareSnapshot.network.transportSignature}"
+                                                        governanceViewModel.planReadOnlyProbes(goal, ctxText)
+                                                    },
+                                                    onExecuteReadOnlyProbes = {
+                                                        governanceViewModel.executeApprovedReadOnlyPlan(
+                                                            component = serverMcp,
+                                                            secret = if (serverMcp != null) viewModel.loadMcpSecret(serverMcp.id) else ""
+                                                        )
+                                                    },
+                                                    onProposePatch = { errOrDiff ->
+                                                        governanceViewModel.proposePatch(state.workspaceContent, errOrDiff)
+                                                    },
+                                                    onStagePatch = { prop ->
+                                                        viewModel.stageAiPatchReplacements(prop.toReplacementPairs())
+                                                    },
+                                                    onDiagnoseImageUri = { uri, note ->
+                                                        governanceViewModel.diagnoseImageUri(uri, note)
+                                                    },
+                                                    onCompilePolicy = { nl ->
+                                                        governanceViewModel.compileAutomationPolicy(nl)
+                                                    },
+                                                    onInstallCompiledRule = { rule ->
+                                                        viewModel.addTriggerRule(rule)
+                                                        viewModel.showBanner("Installed AI-compiled rule '${rule.name}' (approval gated).")
+                                                    },
+                                                    onApplyRecommendedPoll = { secs ->
+                                                        viewModel.setPollInterval(secs)
+                                                        viewModel.showBanner("Applied recommended polling interval: ${secs}s.")
+                                                    },
+                                                    onQueueSafeCommand = { cmd ->
+                                                        viewModel.queueSuggestedCommand(cmd)
+                                                    },
+                                                    onRunSafetyEval = governanceViewModel::runSafetyRegressionSuite,
+                                                    onClearTelemetry = governanceViewModel::clearTelemetry,
+                                                    onDismissError = governanceViewModel::dismissError
+                                                )
+                                                EvolutionOpsSection(
+                                                    state = govState,
+                                                    fleetNodeCount = state.serverProfiles.size,
+                                                    onProbeFleetQuorum = { policy ->
+                                                        governanceViewModel.probeFleetQuorum(state.serverProfiles, policy)
+                                                    },
+                                                    onRebuildVectorIndex = {
+                                                        governanceViewModel.rebuildEncryptedVectorIndex(
+                                                            notes = omniState?.notes.orEmpty(),
+                                                            nodes = omniState?.graphNodes.orEmpty(),
+                                                            playbooks = state.playbooks
+                                                        )
+                                                    },
+                                                    onSearchVectorIndex = governanceViewModel::searchEncryptedVectorIndex,
+                                                    onRunChaos = { fault ->
+                                                        governanceViewModel.runChaosSimulation(
+                                                            fault = fault,
+                                                            playbook = state.playbooks.firstOrNull(),
+                                                            triggerRules = state.triggerRules
+                                                        )
+                                                    },
+                                                    onInspectHealth = governanceViewModel::inspectDeviceHealth,
+                                                    onVerifyMerkleRoot = governanceViewModel::verifyMerkleAuditRoot,
+                                                    onExportMerkleBundle = governanceViewModel::exportMerkleProofBundle
+                                                )
+                                            }
                                         }
                                         VaultSubTab.NOTES -> if (omniViewModel != null && omniState != null) {
                                             val defaultDept = omniState.abacProfile?.departmentCode ?: "OPS"

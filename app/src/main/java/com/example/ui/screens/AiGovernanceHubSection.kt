@@ -160,9 +160,7 @@ fun AiGovernanceHubSection(
     onQueueSafeCommand: (String) -> Unit,
     onRunSafetyEval: () -> Unit,
     onClearTelemetry: () -> Unit,
-    onDismissError: () -> Unit,
-    onRunChaos: (com.example.domain.ChaosFaultType) -> Unit = {},
-    onInspectHealth: () -> Unit = {}
+    onDismissError: () -> Unit
 ) {
     val c = CommandColors
     var riskCmdDraft by remember { mutableStateOf("git status --short --branch") }
@@ -603,72 +601,6 @@ fun AiGovernanceHubSection(
                                 Text("Install Rule (Approval Gated)", color = c.safe)
                             }
                         }
-                    }
-                }
-            }
-        }
-
-        // 8. Chaos Simulator & Device Thermal Health Guard
-        CommandCardSurface(accentColor = c.accent) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Outlined.Build, contentDescription = null, tint = c.accent)
-                    Text("Chaos Simulator & Thermal Health Guard", style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold), color = c.textPrimary)
-                }
-                Text("Dry-run fault injection (captive portal, latency, VPN drop, drift) & check device battery/thermal throttling.", style = MaterialTheme.typography.labelSmall, color = c.textMuted)
-
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    com.example.domain.ChaosFaultType.entries.forEach { fault ->
-                        OutlinedButton(
-                            onClick = { onRunChaos(fault) },
-                            border = BorderStroke(1.dp, c.border),
-                            modifier = Modifier.testTag("chaos_btn_${fault.name}")
-                        ) {
-                            Text(fault.label.substringBefore(' '), color = c.textPrimary, style = MaterialTheme.typography.labelSmall)
-                        }
-                    }
-                }
-
-                state.chaosSimulationResult?.let { res ->
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(c.bg)
-                            .border(1.dp, c.accent, RoundedCornerShape(8.dp))
-                            .padding(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Text("Chaos: ${res.faultType.label}", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold), color = c.accent)
-                        Text(res.simulationSummary, style = MaterialTheme.typography.bodySmall, color = c.textPrimary)
-                        Text("Auto-heal triggered: ${res.autoHealTriggered}", style = MaterialTheme.typography.labelSmall, color = if (res.autoHealTriggered) c.safe else c.warn)
-                    }
-                }
-
-                OutlinedButton(
-                    onClick = onInspectHealth,
-                    border = BorderStroke(1.dp, c.safe),
-                    modifier = Modifier.testTag("inspect_device_health_button")
-                ) {
-                    Text("Check Device Thermal & Battery Health", color = c.safe)
-                }
-
-                state.deviceHealth?.let { h ->
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(c.bg)
-                            .border(1.dp, if (h.shouldThrottleHeavyTasks) c.warn else c.safe, RoundedCornerShape(8.dp))
-                            .padding(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Text(
-                            "Battery: ${h.batteryPercent}% (${if (h.isCharging) "Charging" else "Discharging"}) · Thermal: ${h.thermalStatus}",
-                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                            color = if (h.shouldThrottleHeavyTasks) c.warn else c.safe
-                        )
-                        Text(h.reason, style = MaterialTheme.typography.labelSmall, color = c.textSecondary)
                     }
                 }
             }

@@ -42,12 +42,13 @@ class GovernanceMonitorWorker(
             return Result.success()
         }
 
+        val health = DeviceThermalGuard.inspectHealth(applicationContext)
         val client = ServerCommanderClient()
         val pendingResult = client.fetchPendingRequests(cfg)
         val pendingCount = pendingResult.getOrNull()?.size
         val hostLabel = cfg.host.ifBlank { "Tailscale" }
 
-        // Check backup staleness & saved baseline drift on active host
+        // Check backup staleness & saved baseline drift on active host (skip drift probe when throttled)
         val backupStore = com.example.data.BackupAutomationStore(applicationContext)
         val enabledTargets = backupStore.loadTargets().filter { it.enabled }
         val staleBackup = enabledTargets.isNotEmpty() && (
@@ -55,11 +56,13 @@ class GovernanceMonitorWorker(
         )
 
         var driftCount = 0
-        val baselines = store.loadBaselines()
-        baselines["git-status"]?.let { base ->
-            val currentDiag = client.runDiagnostic(cfg, com.example.model.AllowlistedCommand.GIT_STATUS).getOrNull()
-            if (currentDiag != null && currentDiag.stdout != base.stdoutSnapshot) {
-                driftCount++
+        if (!health.shouldThrottleHeavyTasks) {
+            val baselines = store.loadBaselines()
+            baselines["git-status"]?.let { base ->
+                val currentDiag = client.runDiagnostic(cfg, com.example.model.AllowlistedCommand.GIT_STATUS).getOrNull()
+                if (currentDiag != null && currentDiag.stdout != base.stdoutSnapshot) {
+                    driftCount++
+                }
             }
         }
 
@@ -68,6 +71,7 @@ class GovernanceMonitorWorker(
         val statusSuffix = buildList {
             if (driftCount > 0) add("Drift:$driftCount")
             if (staleBackup) add("BackupDue")
+            if (health.shouldThrottleHeavyTasks) add("Throttled")
         }.joinToString(" · ")
         val baseSummary = if (pendingCount != null) "$hostLabel · $pendingCount pending" else "$hostLabel · Unreachable"
         val summary = if (statusSuffix.isNotBlank()) "$baseSummary · $statusSuffix" else baseSummary
