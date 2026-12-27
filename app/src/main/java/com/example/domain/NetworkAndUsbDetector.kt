@@ -18,9 +18,11 @@ import android.nfc.NfcManager
 import android.os.Build
 import android.os.StatFs
 import android.os.storage.StorageManager
+import android.telephony.TelephonyManager
 import androidx.core.content.ContextCompat
 import com.example.model.BluetoothDeviceEntry
 import com.example.model.BluetoothRadioInfo
+import com.example.model.CellularNetworkInfo
 import com.example.model.HardwareConnectionSnapshot
 import com.example.model.NetworkServiceInfo
 import com.example.model.NfcRadioInfo
@@ -230,6 +232,32 @@ object NetworkAndUsbDetector {
         val connected = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true || tailscaleIp != null
         val metered = cm?.isActiveNetworkMetered ?: true
         val hasVpn = caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true || tailscaleIp != null
+        val captivePortal = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL) == true
+        val congested = caps?.let { !it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_CONGESTED) } == true
+        val suspended = caps?.let { !it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED) } == true
+        val capsRoaming = caps?.let { !it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING) } == true
+        val signalDbm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && caps != null) {
+            runCatching { caps.signalStrength }.getOrNull()?.takeIf { it != NetworkCapabilities.SIGNAL_STRENGTH_UNSPECIFIED }
+        } else {
+            null
+        }
+        val privateDnsActive = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            runCatching { linkProps?.isPrivateDnsActive == true }.getOrDefault(false)
+        } else {
+            false
+        }
+        val privateDnsServer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            runCatching { linkProps?.privateDnsServerName.orEmpty() }.getOrDefault("")
+        } else {
+            ""
+        }
+        val linkMtu = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching { linkProps?.mtu ?: 0 }.getOrDefault(0)
+        } else {
+            0
+        }
+        val availableTransports = collectAvailableTransports(cm)
+        val cellularInfo = inspectCellular(context, capsRoaming, signalDbm, caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true)
 
         return NetworkServiceInfo(
             primaryTransport = primary,
@@ -239,12 +267,124 @@ object NetworkAndUsbDetector {
             hasVpn = hasVpn,
             tailscaleIp = tailscaleIp,
             activeTransports = transports,
+            availableTransports = availableTransports,
             downstreamKbps = caps?.linkDownstreamBandwidthKbps ?: 0,
             upstreamKbps = caps?.linkUpstreamBandwidthKbps ?: 0,
             linkDnsServers = dnsServers,
             interfaceNames = ifNames,
+            privateDnsActive = privateDnsActive,
+            privateDnsServerName = privateDnsServer,
+            linkMtu = linkMtu,
+            isCaptivePortal = captivePortal,
+            isCongested = congested,
+            isSuspended = suspended,
+            isRoaming = capsRoaming || (cellularInfo?.isRoaming == true),
+            signalStrengthDbm = signalDbm,
+            cellular = cellularInfo,
             scannedAt = now
         )
+    }
+
+    @Suppress("DEPRECATION")
+    private fun collectAvailableTransports(cm: ConnectivityManager?): List<String> {
+        if (cm == null) return emptyList()
+        return runCatching {
+            cm.allNetworks.flatMap { net ->
+                val nc = cm.getNetworkCapabilities(net) ?: return@flatMap emptyList()
+                buildList {
+                    if (nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) add("Wi-Fi")
+                    if (nc.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) add("Cellular")
+                    if (nc.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) add("Ethernet")
+                    if (nc.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) add("VPN")
+                    if (nc.hasTransport(NetworkCapabilities.TRANSPORT_BLUETOOTH)) add("Bluetooth")
+                    if (nc.hasTransport(NetworkCapabilities.TRANSPORT_USB)) add("USB Tethering")
+                }
+            }.distinct()
+        }.getOrDefault(emptyList())
+    }
+
+    private fun inspectCellular(
+        context: Context,
+        capsRoaming: Boolean,
+        signalDbm: Int?,
+        cellularActive: Boolean
+    ): CellularNetworkInfo? {
+        val tm = runCatching { context.getSystemService(TelephonyManager::class.java) }.getOrNull() ?: return null
+        val carrier = runCatching { tm.networkOperatorName.orEmpty().trim() }.getOrDefault("")
+        val roaming = capsRoaming || runCatching { tm.isNetworkRoaming }.getOrDefault(false)
+        val simState = when (runCatching { tm.simState }.getOrDefault(TelephonyManager.SIM_STATE_UNKNOWN)) {
+            TelephonyManager.SIM_STATE_READY -> "Ready"
+            TelephonyManager.SIM_STATE_ABSENT -> "Absent"
+            TelephonyManager.SIM_STATE_PIN_REQUIRED, TelephonyManager.SIM_STATE_PUK_REQUIRED -> "Locked"
+            TelephonyManager.SIM_STATE_NETWORK_LOCKED -> "Carrier Locked"
+            else -> "Unknown"
+        }
+        @Suppress("DEPRECATION")
+        val phoneType = when (runCatching { tm.phoneType }.getOrDefault(TelephonyManager.PHONE_TYPE_NONE)) {
+            TelephonyManager.PHONE_TYPE_GSM -> "GSM"
+            TelephonyManager.PHONE_TYPE_CDMA -> "CDMA"
+            TelephonyManager.PHONE_TYPE_SIP -> "SIP"
+            else -> "None"
+        }
+        val dataState = when (runCatching { tm.dataState }.getOrDefault(TelephonyManager.DATA_UNKNOWN)) {
+            TelephonyManager.DATA_CONNECTED -> "Connected"
+            TelephonyManager.DATA_CONNECTING -> "Connecting"
+            TelephonyManager.DATA_SUSPENDED -> "Suspended"
+            TelephonyManager.DATA_DISCONNECTED -> "Disconnected"
+            else -> "Unknown"
+        }
+        val genLabel = runCatching {
+            val typeInt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                tm.dataNetworkType
+            } else {
+                @Suppress("DEPRECATION")
+                tm.networkType
+            }
+            classifyCellularGeneration(typeInt)
+        }.getOrDefault("Unknown")
+
+        if (!cellularActive && carrier.isEmpty() && simState == "Absent") {
+            return CellularNetworkInfo(
+                carrierName = "",
+                generationLabel = "No SIM",
+                dataStateLabel = dataState,
+                simStateLabel = simState,
+                phoneTypeLabel = phoneType,
+                isRoaming = false,
+                signalDbm = signalDbm
+            )
+        }
+        return CellularNetworkInfo(
+            carrierName = carrier,
+            generationLabel = genLabel,
+            dataStateLabel = dataState,
+            simStateLabel = simState,
+            phoneTypeLabel = phoneType,
+            isRoaming = roaming,
+            signalDbm = signalDbm
+        )
+    }
+
+    @Suppress("DEPRECATION")
+    private fun classifyCellularGeneration(networkType: Int): String = when (networkType) {
+        TelephonyManager.NETWORK_TYPE_NR -> "5G NR"
+        TelephonyManager.NETWORK_TYPE_LTE -> "4G LTE"
+        TelephonyManager.NETWORK_TYPE_IWLAN -> "Wi-Fi Calling (IWLAN)"
+        TelephonyManager.NETWORK_TYPE_HSPAP,
+        TelephonyManager.NETWORK_TYPE_HSPA,
+        TelephonyManager.NETWORK_TYPE_HSDPA,
+        TelephonyManager.NETWORK_TYPE_HSUPA,
+        TelephonyManager.NETWORK_TYPE_UMTS,
+        TelephonyManager.NETWORK_TYPE_EVDO_0,
+        TelephonyManager.NETWORK_TYPE_EVDO_A,
+        TelephonyManager.NETWORK_TYPE_EVDO_B,
+        TelephonyManager.NETWORK_TYPE_EHRPD -> "3G"
+        TelephonyManager.NETWORK_TYPE_EDGE,
+        TelephonyManager.NETWORK_TYPE_GPRS,
+        TelephonyManager.NETWORK_TYPE_CDMA,
+        TelephonyManager.NETWORK_TYPE_1xRTT,
+        TelephonyManager.NETWORK_TYPE_IDEN -> "2G"
+        else -> "Unknown"
     }
 
     fun inspectUsbDevices(context: Context): List<UsbDeviceEntry> {

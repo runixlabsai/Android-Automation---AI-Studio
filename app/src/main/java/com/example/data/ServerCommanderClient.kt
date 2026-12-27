@@ -476,8 +476,9 @@ class ServerCommanderClient {
             }
             .build()
 
+        val client = resolveClient(config)
         return HttpClientPool.executeWithRetry(
-            client = commanderHttpClient,
+            client = client,
             request = req,
             allowRetryOnPost = false
         ) { resp ->
@@ -488,9 +489,20 @@ class ServerCommanderClient {
         }
     }
 
+    private fun resolveClient(config: ServerConfig): okhttp3.OkHttpClient {
+        val pinCfg = config.toTlsPinConfig() ?: return commanderHttpClient
+        val cacheKey = "${config.host.trim()}|${config.customCaPem.hashCode()}|${config.spkiPinsCsv.trim()}"
+        pinnedClients[cacheKey]?.let { return it }
+        val built = HttpClientPool.buildPinnedClient(pinCfg, connectMs = 5_000L, readMs = 10_000L)
+            .getOrThrow()
+        pinnedClients[cacheKey] = built
+        return built
+    }
+
     private companion object {
         val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         val commanderHttpClient by lazy { HttpClientPool.clientWithTimeouts(5_000L, 10_000L) }
+        val pinnedClients = java.util.concurrent.ConcurrentHashMap<String, okhttp3.OkHttpClient>()
     }
 
     class HttpStatusException(val statusCode: Int, message: String) : IllegalStateException(message)

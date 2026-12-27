@@ -13,7 +13,8 @@ enum class VaultSubTab(val label: String) {
     GRAPH("Graph"),
     MCP("MCP"),
     DEV("IDE"),
-    IO("I/O")
+    IO("I/O"),
+    AI_OPS("AI Ops")
 }
 
 enum class SecurityClearance(val wireValue: String, val label: String) {

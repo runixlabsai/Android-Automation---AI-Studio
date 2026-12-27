@@ -133,6 +133,7 @@ import kotlinx.coroutines.launch
 import com.example.ui.screens.AbacProfileDialog
 import com.example.ui.screens.ActionsAndDiagnosticsSection
 import com.example.ui.screens.AgentStudioSection
+import com.example.ui.screens.AiGovernanceHubSection
 import com.example.ui.screens.AiProvidersDialog
 import com.example.ui.screens.BatchExtractionSection
 import com.example.ui.screens.CommandPaletteDialog
@@ -158,9 +159,11 @@ fun CommandCenterScreen(
     viewModel: CommandCenterViewModel,
     omniViewModel: OmniChatViewModel?,
     signedInUserLabel: String,
-    onRequestSignIn: () -> Unit = {}
+    onRequestSignIn: () -> Unit = {},
+    governanceViewModel: AiGovernanceViewModel = androidx.lifecycle.viewmodel.compose.viewModel()
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val govState by governanceViewModel.uiState.collectAsStateWithLifecycle()
     val omniState = omniViewModel?.uiState?.collectAsStateWithLifecycle()?.value
     val emptySwarmFlow = remember { kotlinx.coroutines.flow.MutableStateFlow(com.example.model.SwarmRunState()) }
     val swarmState by (omniViewModel?.swarmState ?: emptySwarmFlow).collectAsStateWithLifecycle()
@@ -462,40 +465,40 @@ fun CommandCenterScreen(
                                         onClick = { showTopOverflow = true },
                                         modifier = Modifier.testTag("topbar_overflow_button")
                                     ) {
-                                        Icon(Icons.Outlined.MoreVert, contentDescription = "More actions", tint = c.textPrimary, modifier = Modifier.size(22.dp))
+                                        Icon(Icons.Outlined.MoreVert, contentDescription = stringResource(R.string.overflow_more_actions), tint = c.textPrimary, modifier = Modifier.size(22.dp))
                                     }
                                     DropdownMenu(
                                         expanded = showTopOverflow,
                                         onDismissRequest = { showTopOverflow = false }
                                     ) {
                                         DropdownMenuItem(
-                                            text = { Text("Preflight Self-Check") },
+                                            text = { Text(stringResource(R.string.overflow_preflight)) },
                                             leadingIcon = { Icon(Icons.Outlined.VerifiedUser, contentDescription = null, tint = c.safe) },
                                             onClick = { showTopOverflow = false; viewModel.openPreflightDialog() },
                                             modifier = Modifier.testTag("overflow_preflight_item")
                                         )
                                         if (omniViewModel != null) {
                                             DropdownMenuItem(
-                                                text = { Text("AI Providers") },
+                                                text = { Text(stringResource(R.string.overflow_ai_providers)) },
                                                 leadingIcon = { Icon(Icons.Outlined.Tune, contentDescription = null) },
                                                 onClick = { showTopOverflow = false; showProvidersDialog = true },
                                                 modifier = Modifier.testTag("overflow_providers_item")
                                             )
                                         }
                                         DropdownMenuItem(
-                                            text = { Text("Theme Variations") },
+                                            text = { Text(stringResource(R.string.overflow_theme_variations)) },
                                             leadingIcon = { Icon(Icons.Outlined.Palette, contentDescription = null) },
                                             onClick = { showTopOverflow = false; viewModel.openVariationPicker(true) },
                                             modifier = Modifier.testTag("overflow_variations_item")
                                         )
                                         DropdownMenuItem(
-                                            text = { Text("Refresh Host & Radio") },
+                                            text = { Text(stringResource(R.string.overflow_refresh_host)) },
                                             leadingIcon = { Icon(Icons.Outlined.Refresh, contentDescription = null) },
                                             onClick = { showTopOverflow = false; viewModel.refreshLocalAndLive() },
                                             modifier = Modifier.testTag("overflow_refresh_item")
                                         )
                                         DropdownMenuItem(
-                                            text = { Text(if (omniViewModel != null) "Sign out" else "Sign in with Google") },
+                                            text = { Text(if (omniViewModel != null) stringResource(R.string.overflow_sign_out) else stringResource(R.string.overflow_sign_in)) },
                                             leadingIcon = {
                                                 Icon(
                                                     if (omniViewModel != null) Icons.AutoMirrored.Outlined.Logout else Icons.AutoMirrored.Outlined.Login,
@@ -912,6 +915,12 @@ fun CommandCenterScreen(
                                             triggerRules = state.triggerRules,
                                             predictiveRecommendations = state.predictiveRecommendations,
                                             triggerActivityLog = state.triggerActivityLog,
+                                            connectivityMemory = state.connectivityMemory,
+                                            lastSyncedLabel = state.lastSyncedAtLabel,
+                                            onToggleAutoHeal = viewModel::toggleAutoHealConnectivity,
+                                            onRunSmartRemediation = { viewModel.runSmartRemediation(silent = false) },
+                                            onExportVerifiedBundle = viewModel::exportVerifiedIncidentBundle,
+                                            onResetConnectivityMemory = viewModel::resetConnectivityMemory,
                                             onRefreshHardware = viewModel::refreshHardwareSnapshot,
                                             onScanBluetoothLe = viewModel::scanBluetoothLe,
                                             onToggleNfcReaderMode = viewModel::setNfcReaderModeActive,
@@ -947,6 +956,72 @@ fun CommandCenterScreen(
                                             onDismissRestorePassphrase = viewModel::dismissRestorePassphrasePrompt,
                                             onNotify = viewModel::showBanner
                                         )
+                                        VaultSubTab.AI_OPS -> {
+                                            val serverMcp = state.mcpComponents.firstOrNull {
+                                                it.id == com.example.model.McpBuiltIns.SERVER_COMMANDER_ID && it.endpointUrl.isNotBlank()
+                                            }
+                                            AiGovernanceHubSection(
+                                                state = govState,
+                                                defaultDiagnosticText = state.lastDiagnostic?.let { "${it.command}\n${it.stdout}\n${it.stderr}".trim() }.orEmpty(),
+                                                defaultWorkspacePath = state.workspacePath,
+                                                hasConnectedMcp = serverMcp != null,
+                                                onRunIncidentTriage = {
+                                                    governanceViewModel.runIncidentTriage(viewModel.buildVerifiedIncidentBundleText())
+                                                },
+                                                onAssessCommandRisk = { cmd ->
+                                                    governanceViewModel.assessCommandRisk(cmd, "active host: ${state.serverConfig.host.ifBlank { "preview" }}")
+                                                },
+                                                onAdviseConnectivityAndDrift = {
+                                                    val memSummary = buildString {
+                                                        val mem = state.connectivityMemory
+                                                        appendLine("Quality: ${mem.currentPolicy.qualityTier.label} (${mem.currentPolicy.activeFailure.label})")
+                                                        appendLine("Transport: ${state.hardwareSnapshot.network.transportSignature}")
+                                                        appendLine("Auto-heal: ${mem.autoHealEnabled}, Recoveries: ${mem.totalRecoveriesLearned}/${mem.totalRemediationsRun}")
+                                                        mem.profiles.take(6).forEach { p ->
+                                                            appendLine("- ${p.signature}: score ${p.healthScore}/100, reliability ${p.reliabilityPercent}%, ewma ${p.ewmaLatencyMs.toInt()}ms")
+                                                        }
+                                                    }
+                                                    val driftText = state.baselines.values.joinToString("\n") { "- ${it.commandWireName} saved ${it.savedAt}" }
+                                                    governanceViewModel.adviseConnectivityAndDrift(memSummary, driftText)
+                                                },
+                                                onPlanReadOnlyProbes = { goal ->
+                                                    val ctxText = "Host: ${state.serverConfig.host.ifBlank { "preview" }}, Pending: ${state.pendingJobs.size}, Network: ${state.hardwareSnapshot.network.transportSignature}"
+                                                    governanceViewModel.planReadOnlyProbes(goal, ctxText)
+                                                },
+                                                onExecuteReadOnlyProbes = {
+                                                    governanceViewModel.executeApprovedReadOnlyPlan(
+                                                        component = serverMcp,
+                                                        secret = if (serverMcp != null) viewModel.loadMcpSecret(serverMcp.id) else ""
+                                                    )
+                                                },
+                                                onProposePatch = { errOrDiff ->
+                                                    governanceViewModel.proposePatch(state.workspaceContent, errOrDiff)
+                                                },
+                                                onStagePatch = { prop ->
+                                                    viewModel.stageAiPatchReplacements(prop.toReplacementPairs())
+                                                },
+                                                onDiagnoseImageUri = { uri, note ->
+                                                    governanceViewModel.diagnoseImageUri(uri, note)
+                                                },
+                                                onCompilePolicy = { nl ->
+                                                    governanceViewModel.compileAutomationPolicy(nl)
+                                                },
+                                                onInstallCompiledRule = { rule ->
+                                                    viewModel.addTriggerRule(rule)
+                                                    viewModel.showBanner("Installed AI-compiled rule '${rule.name}' (approval gated).")
+                                                },
+                                                onApplyRecommendedPoll = { secs ->
+                                                    viewModel.setPollInterval(secs)
+                                                    viewModel.showBanner("Applied recommended polling interval: ${secs}s.")
+                                                },
+                                                onQueueSafeCommand = { cmd ->
+                                                    viewModel.queueSuggestedCommand(cmd)
+                                                },
+                                                onRunSafetyEval = governanceViewModel::runSafetyRegressionSuite,
+                                                onClearTelemetry = governanceViewModel::clearTelemetry,
+                                                onDismissError = governanceViewModel::dismissError
+                                            )
+                                        }
                                         VaultSubTab.NOTES -> if (omniViewModel != null && omniState != null) {
                                             val defaultDept = omniState.abacProfile?.departmentCode ?: "OPS"
                                             VaultNotesSection(
@@ -1168,7 +1243,12 @@ fun CommandCenterScreen(
                                                 "Explain any errors or anomalous output in this terminal session and propose safe remediation steps:\n```\n$output\n```"
                                             )
                                             viewModel.selectTab(CommandTab.CHAT)
-                                        } else null
+                                        } else null,
+                                        approvalDialogRisk = govState.approvalDialogRisk,
+                                        approvalRiskLoading = govState.approvalRiskLoading,
+                                        onPrepareApprovalRisk = governanceViewModel::prepareApprovalDialogRisk,
+                                        onClearApprovalRisk = governanceViewModel::clearApprovalDialogRisk,
+                                        onRecordApprovalOutcome = governanceViewModel::recordApprovalOutcome
                                     )
                                 }
                             }
@@ -1468,10 +1548,12 @@ fun CommandCenterScreen(
             profiles = state.serverProfiles,
             activeProfileId = state.activeProfileId,
             backgroundMonitorEnabled = state.backgroundMonitorEnabled,
+            biometricBoundSigningEnabled = state.biometricBoundSigningEnabled,
             onSaveProfile = viewModel::saveServerProfile,
             onSwitchProfile = viewModel::switchServerProfile,
             onDeleteProfile = viewModel::deleteServerProfile,
             onToggleBackgroundMonitor = viewModel::toggleBackgroundMonitor,
+            onToggleBiometricBoundSigning = viewModel::toggleBiometricBoundSigning,
             onDismiss = { viewModel.openSettingsDialog(false) },
             onSaveAndConnect = viewModel::saveAndConnect,
             onPollIntervalChange = viewModel::setPollInterval,

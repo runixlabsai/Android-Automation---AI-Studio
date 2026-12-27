@@ -29,6 +29,7 @@ class HardwareConnectionMonitor(
 ) {
     private var started = false
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var transportCallback: ConnectivityManager.NetworkCallback? = null
     private var hwReceiver: BroadcastReceiver? = null
 
     fun start() {
@@ -42,9 +43,30 @@ class HardwareConnectionMonitor(
                 override fun onLost(network: Network) = onNetworkChanged()
                 override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) =
                     onNetworkChanged()
+                override fun onLinkPropertiesChanged(network: Network, linkProperties: android.net.LinkProperties) =
+                    onNetworkChanged()
             }
             cm?.registerDefaultNetworkCallback(cb)
             networkCallback = cb
+
+            // Track secondary / standby transports (e.g., Cellular ready when Wi-Fi degrades, VPN tunnel flips)
+            val allCb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) = onNetworkChanged()
+                override fun onLost(network: Network) = onNetworkChanged()
+                override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) =
+                    onNetworkChanged()
+            }
+            val request = android.net.NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+                .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+                .addTransportType(NetworkCapabilities.TRANSPORT_USB)
+                .addTransportType(NetworkCapabilities.TRANSPORT_BLUETOOTH)
+                .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .build()
+            cm?.registerNetworkCallback(request, allCb)
+            transportCallback = allCb
         }
 
         runCatching {
@@ -66,6 +88,7 @@ class HardwareConnectionMonitor(
                         }
                         BluetoothAdapter.ACTION_STATE_CHANGED -> onBluetoothChanged("radio", false)
                         NfcAdapter.ACTION_ADAPTER_STATE_CHANGED -> onNfcChanged()
+                        ConnectivityManager.ACTION_RESTRICT_BACKGROUND_CHANGED -> onNetworkChanged()
                     }
                 }
             }
@@ -76,6 +99,9 @@ class HardwareConnectionMonitor(
                 addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
                 addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
                 addAction(NfcAdapter.ACTION_ADAPTER_STATE_CHANGED)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    addAction(ConnectivityManager.ACTION_RESTRICT_BACKGROUND_CHANGED)
+                }
             }
             ContextCompat.registerReceiver(
                 context,
@@ -104,13 +130,15 @@ class HardwareConnectionMonitor(
     fun stop() {
         if (!started) return
         started = false
+        val cm = runCatching { context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager }.getOrNull()
         networkCallback?.let { cb ->
-            runCatching {
-                val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-                cm?.unregisterNetworkCallback(cb)
-            }
+            runCatching { cm?.unregisterNetworkCallback(cb) }
         }
         networkCallback = null
+        transportCallback?.let { cb ->
+            runCatching { cm?.unregisterNetworkCallback(cb) }
+        }
+        transportCallback = null
         hwReceiver?.let { receiver ->
             runCatching { context.unregisterReceiver(receiver) }
         }

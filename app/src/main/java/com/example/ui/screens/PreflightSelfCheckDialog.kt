@@ -32,6 +32,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
@@ -39,6 +40,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.example.R
 import com.example.domain.PreflightReport
 import com.example.domain.PreflightStatus
 import com.example.ui.components.BadgeTone
@@ -92,7 +94,7 @@ fun PreflightSelfCheckDialog(
                             modifier = Modifier.size(22.dp)
                         )
                         Text(
-                            text = "Preflight Self-Check",
+                            text = stringResource(R.string.preflight_title),
                             style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                             color = c.textPrimary
                         )
@@ -115,10 +117,11 @@ fun PreflightSelfCheckDialog(
                 }
 
                 if (isRunning) {
+                    val runningCd = stringResource(R.string.preflight_running_cd)
                     LinearProgressIndicator(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .semantics { contentDescription = "Running preflight security and radio checks" },
+                            .semantics { contentDescription = runningCd },
                         color = c.accent,
                         trackColor = c.bg
                     )

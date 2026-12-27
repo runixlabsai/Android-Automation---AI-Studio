@@ -115,6 +115,11 @@ fun JobsAndApprovalSection(
     onClearSessionBuffer: () -> Unit = {},
     onExplainSessionOutput: ((String) -> Unit)? = null,
     sessionBufferLineCount: Int = 0,
+    approvalDialogRisk: com.example.model.CommandRiskAssessment? = null,
+    approvalRiskLoading: Boolean = false,
+    onPrepareApprovalRisk: (String) -> Unit = {},
+    onClearApprovalRisk: () -> Unit = {},
+    onRecordApprovalOutcome: (com.example.model.CommandRiskAssessment?, Boolean) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val c = CommandColors
@@ -841,9 +846,16 @@ fun JobsAndApprovalSection(
     }
 
     jobToApprove?.let { job ->
+        androidx.compose.runtime.LaunchedEffect(job.id, job.command) {
+            onPrepareApprovalRisk(job.command)
+        }
         val requiredPhrase = TailscaleSecurity.requiredApprovalPhrase(job.highRisk)
         AlertDialog(
-            onDismissRequest = { jobToApprove = null },
+            onDismissRequest = {
+                onRecordApprovalOutcome(approvalDialogRisk, false)
+                onClearApprovalRisk()
+                jobToApprove = null
+            },
             containerColor = c.surface,
             title = {
                 Text(
@@ -858,6 +870,10 @@ fun JobsAndApprovalSection(
                         text = job.command,
                         style = MaterialTheme.typography.labelMedium,
                         color = c.textPrimary
+                    )
+                    CommandRiskGateCard(
+                        assessment = approvalDialogRisk,
+                        isLoading = approvalRiskLoading
                     )
                     Text(
                         text = "Type '$requiredPhrase' to confirm:",
@@ -875,20 +891,22 @@ fun JobsAndApprovalSection(
             confirmButton = {
                 Button(
                     onClick = {
+                        val finishApprove = {
+                            onRecordApprovalOutcome(approvalDialogRisk, true)
+                            onClearApprovalRisk()
+                            onApproveJob(job)
+                            jobToApprove = null
+                        }
                         if (job.highRisk) {
                             BiometricGate.authenticateOrProceed(
                                 context = context,
                                 title = biometricApprovalTitle,
                                 subtitle = job.command.take(80),
-                                onSuccess = {
-                                    onApproveJob(job)
-                                    jobToApprove = null
-                                },
+                                onSuccess = finishApprove,
                                 onError = { onNotify("Biometric check cancelled: $it") }
                             )
                         } else {
-                            onApproveJob(job)
-                            jobToApprove = null
+                            finishApprove()
                         }
                     },
                     enabled = approvalPhraseInput.trim() == requiredPhrase,
@@ -901,7 +919,11 @@ fun JobsAndApprovalSection(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { jobToApprove = null }) {
+                TextButton(onClick = {
+                    onRecordApprovalOutcome(approvalDialogRisk, false)
+                    onClearApprovalRisk()
+                    jobToApprove = null
+                }) {
                     Text("Cancel", color = c.textSecondary)
                 }
             }

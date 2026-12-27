@@ -92,6 +92,12 @@ fun ConnectionsAndBackupSection(
     triggerRules: List<AutomationTriggerRule> = emptyList(),
     predictiveRecommendations: List<PredictiveRecommendation> = emptyList(),
     triggerActivityLog: List<String> = emptyList(),
+    connectivityMemory: com.example.model.ConnectivityMemorySnapshot = com.example.model.ConnectivityMemorySnapshot(),
+    lastSyncedLabel: String = "",
+    onToggleAutoHeal: (Boolean) -> Unit = {},
+    onRunSmartRemediation: () -> Unit = {},
+    onExportVerifiedBundle: () -> Unit = {},
+    onResetConnectivityMemory: () -> Unit = {},
     onRefreshHardware: () -> Unit,
     onScanBluetoothLe: () -> Unit = {},
     onToggleNfcReaderMode: (Boolean) -> Unit = {},
@@ -206,6 +212,16 @@ fun ConnectionsAndBackupSection(
                 }
             }
         }
+
+        AdaptiveConnectivityCard(
+            network = net,
+            memory = connectivityMemory,
+            lastSyncedLabel = lastSyncedLabel,
+            onToggleAutoHeal = onToggleAutoHeal,
+            onRunSmartRemediation = onRunSmartRemediation,
+            onExportVerifiedBundle = onExportVerifiedBundle,
+            onResetMemory = onResetConnectivityMemory
+        )
 
         CommandCardSurface(accentColor = c.accent) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {

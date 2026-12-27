@@ -6,9 +6,20 @@ data class ServerProfile(
     val host: String,
     val port: Int = 3000,
     val authToken: String = "",
-    val approvalToken: String = ""
+    val approvalToken: String = "",
+    val useTls: Boolean = false,
+    val customCaPem: String = "",
+    val spkiPinsCsv: String = ""
 ) {
-    fun toServerConfig(): ServerConfig = ServerConfig(host, port, authToken, approvalToken)
+    fun toServerConfig(): ServerConfig = ServerConfig(
+        host = host,
+        port = port,
+        authToken = authToken,
+        approvalToken = approvalToken,
+        useTls = useTls,
+        customCaPem = customCaPem,
+        spkiPinsCsv = spkiPinsCsv
+    )
 }
 
 enum class WorkflowStepKind(val wireValue: String, val label: String) {

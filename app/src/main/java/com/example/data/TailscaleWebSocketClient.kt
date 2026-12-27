@@ -32,14 +32,21 @@ object TailscaleWebSocketClient {
     suspend fun streamSession(
         config: ServerConfig,
         path: String,
-        useTls: Boolean = false,
+        useTls: Boolean = config.effectiveUseTls,
         onFrameText: (String) -> Unit
     ) = withContext(Dispatchers.IO) {
         require(TailscaleSecurity.isAllowedServerHost(config.host)) {
             "WebSocket host blocked by Tailscale security policy."
         }
         val socket: Socket = if (useTls) {
-            SSLSocketFactory.getDefault().createSocket()
+            val pinCfg = config.toTlsPinConfig()
+            val factory = if (pinCfg != null) {
+                HttpClientPool.buildPinnedClient(pinCfg, connectMs = 4_000L, readMs = 15_000L)
+                    .getOrThrow().sslSocketFactory
+            } else {
+                SSLSocketFactory.getDefault() as SSLSocketFactory
+            }
+            factory.createSocket()
         } else {
             Socket()
         }

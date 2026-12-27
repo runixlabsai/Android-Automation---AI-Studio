@@ -7,6 +7,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.AiProviderKeyStore
 import com.example.data.BackupAutomationStore
+import com.example.data.ConnectivityMemoryStore
 import com.example.data.DevWorkspaceStore
 import com.example.data.McpClient
 import com.example.data.McpRegistryStore
@@ -14,6 +15,7 @@ import com.example.data.ProjectStatusParser
 import com.example.data.ServerCommanderClient
 import com.example.data.ServerConfigStore
 import com.example.data.SignedAuditLogStore
+import com.example.domain.AdaptiveConnectivityEngine
 import com.example.domain.AuditChainStatus
 import com.example.domain.BackupAutomationWorker
 import com.example.domain.BackupEncryptionHelper
@@ -24,6 +26,7 @@ import com.example.domain.DiscoveredServiceEndpoint
 import com.example.domain.ExactMatchPatcher
 import com.example.domain.GovernanceMonitorWorker
 import com.example.domain.HardwareConnectionMonitor
+import com.example.domain.IncidentBundleHelper
 import com.example.domain.NetworkAndUsbDetector
 import com.example.domain.NfcAutomationHelper
 import com.example.domain.OnboardingBundleParser
@@ -50,12 +53,16 @@ import com.example.model.CommandMacro
 import com.example.model.CommandScriptPreset
 import com.example.model.CommandTab
 import com.example.model.ConnectionState
+import com.example.model.ConnectivityFailureSignature
+import com.example.model.ConnectivityMemorySnapshot
 import com.example.model.DevSystemPreset
 import com.example.model.DiagnosticBaseline
 import com.example.model.DiagnosticOutput
 import com.example.model.DiffLine
 import com.example.model.FleetHostResult
 import com.example.model.HardwareConnectionSnapshot
+import com.example.model.NetworkServiceInfo
+import com.example.model.RemediationAction
 import com.example.model.McpAuthType
 import com.example.model.McpBuiltIns
 import com.example.model.McpComponent
@@ -182,7 +189,11 @@ data class CommandCenterUiState(
     // Preflight Self-Check panel state
     val showPreflightDialog: Boolean = false,
     val isRunningPreflight: Boolean = false,
-    val preflightReport: PreflightReport? = null
+    val preflightReport: PreflightReport? = null,
+    // Adaptive Connectivity Memory, staleness tracking & biometric signing preference
+    val lastSyncedAtLabel: String = "",
+    val biometricBoundSigningEnabled: Boolean = false,
+    val connectivityMemory: ConnectivityMemorySnapshot = ConnectivityMemorySnapshot()
 ) {
     val isLiveConnected: Boolean get() = connectionState is ConnectionState.Connected
 }
@@ -196,25 +207,48 @@ class CommandCenterViewModel(application: Application) : AndroidViewModel(applic
     private val devWorkspaceStore = DevWorkspaceStore(application)
     private val backupStore = BackupAutomationStore(application)
     private val signedAuditStore = SignedAuditLogStore(application)
+    private val connectivityMemoryStore = ConnectivityMemoryStore(application)
     private val client = ServerCommanderClient()
     private val terminalRingBuffer = TerminalRingBuffer()
     private var nextReplacementId = 2
     private var pollingJob: Job? = null
     private var sessionStreamJob: Job? = null
     private var lastAutoUsbBackupAtMs = 0L
+    private var lastHostReachable: Boolean? = null
+    private var lastProbeLatencyMs: Long? = null
+    private var lastAutoHealAttemptAtMs = 0L
     private val hardwareMonitor = HardwareConnectionMonitor(
         context = application,
         onNetworkChanged = {
             viewModelScope.launch {
                 val hadVpn = _uiState.value.hardwareSnapshot.network.hasVpn
                 val wasWifi = _uiState.value.hardwareSnapshot.network.activeTransports.contains("Wi-Fi")
+                val wasConnected = _uiState.value.hardwareSnapshot.network.isConnected
                 refreshHardwareSnapshotSuspend(silent = true)
                 val net = _uiState.value.hardwareSnapshot.network
+                val dropped = wasConnected && !net.isConnected
+                connectivityMemoryStore.recordTransportSample(
+                    signature = net.transportSignature,
+                    succeeded = net.isConnected && !net.isCaptivePortal,
+                    downKbps = net.downstreamKbps,
+                    wasDrop = dropped,
+                    wasCaptivePortal = net.isCaptivePortal
+                )
+                refreshConnectivityMemoryState()
                 if (!hadVpn && net.hasVpn) {
                     evaluateAndFireAutoTriggers(AutomationTriggerKind.VPN_ACTIVE, net.tailscaleIp ?: "vpn")
                 }
                 if (!wasWifi && net.activeTransports.contains("Wi-Fi")) {
                     evaluateAndFireAutoTriggers(AutomationTriggerKind.WIFI_CONNECTED, net.primaryTransport)
+                }
+                val mem = _uiState.value.connectivityMemory
+                val nowMs = System.currentTimeMillis()
+                if (mem.autoHealEnabled &&
+                    mem.currentPolicy.activeFailure != ConnectivityFailureSignature.NONE &&
+                    nowMs - lastAutoHealAttemptAtMs > 15_000L
+                ) {
+                    lastAutoHealAttemptAtMs = nowMs
+                    runSmartRemediation(silent = true)
                 }
             }
         },
@@ -289,12 +323,14 @@ class CommandCenterViewModel(application: Application) : AndroidViewModel(applic
                 val activeProfileId = configStore.loadActiveProfileId()
                 val rawMcp = mcpRegistryStore.loadComponents(cfg.baseUrl)
                 val resolvedMcp = McpRegistryStore.resolveAllEndpoints(rawMcp, cfg.baseUrl, profiles, activeProfileId)
+                val macrosList = providerKeyStore.loadMacros()
+                providerKeyStore.finalizeLegacyMigration()
                 object {
                     val serverConfig = cfg
                     val tailscaleIp = TailscaleSecurity.detectLocalTailscaleIPv4()
                     val variation = VisualVariation.fromId(configStore.loadVariation())
                     val pollInterval = configStore.loadPollIntervalSeconds()
-                    val macros = providerKeyStore.loadMacros()
+                    val macros = macrosList
                     val mcpComponents = resolvedMcp
                     val devSystems = devWorkspaceStore.loadSystems()
                     val signingFingerprint = CryptoSecurityHelper.getPublicKeyFingerprint()
@@ -303,12 +339,20 @@ class CommandCenterViewModel(application: Application) : AndroidViewModel(applic
                     val baselines = configStore.loadBaselines()
                     val playbooks = configStore.loadPlaybooks()
                     val bgMonitor = configStore.isBackgroundMonitorEnabled()
+                    val bioSigning = configStore.isBiometricBoundSigningEnabled()
                     val backupTargets = backupStore.loadTargets()
                     val backupSettings = backupStore.loadSettings()
                     val backupHistory = backupStore.loadHistory()
                     val triggerRules = backupStore.loadTriggerRules()
                     val persistedAudit = signedAuditStore.loadRecentAuditEntries(50)
                     val persistedAuditVerification = signedAuditStore.verifyChain()
+                    val connMemory = AdaptiveConnectivityEngine.buildSnapshot(
+                        memoryStore = connectivityMemoryStore,
+                        network = NetworkServiceInfo(),
+                        hostConfigured = cfg.isConfigured,
+                        hostReachable = null,
+                        lastLatencyMs = null
+                    )
                 }
             }
             _uiState.update { current ->
@@ -334,12 +378,14 @@ class CommandCenterViewModel(application: Application) : AndroidViewModel(applic
                     baselines = loaded.baselines,
                     playbooks = loaded.playbooks,
                     backgroundMonitorEnabled = loaded.bgMonitor,
+                    biometricBoundSigningEnabled = loaded.bioSigning,
                     backupTargets = loaded.backupTargets,
                     backupSettings = loaded.backupSettings,
                     backupHistory = loaded.backupHistory,
                     triggerRules = loaded.triggerRules,
                     auditEntries = mergedAudit,
-                    auditChainStatus = chainStatus
+                    auditChainStatus = chainStatus,
+                    connectivityMemory = loaded.connMemory
                 )
                 merged.copy(predictiveRecommendations = recomputePredictive(merged))
             }
@@ -500,25 +546,46 @@ class CommandCenterViewModel(application: Application) : AndroidViewModel(applic
             )
         }
         viewModelScope.launch {
+            val startedMs = System.currentTimeMillis()
             val result = client.fetchCapabilities(config)
+            val elapsedMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(1L)
+            val sig = _uiState.value.hardwareSnapshot.network.transportSignature
             result.onSuccess { caps ->
+                lastHostReachable = true
+                lastProbeLatencyMs = elapsedMs
+                connectivityMemoryStore.recordTransportSample(
+                    signature = sig,
+                    succeeded = true,
+                    latencyMs = elapsedMs,
+                    downKbps = _uiState.value.hardwareSnapshot.network.downstreamKbps
+                )
                 _uiState.update {
                     it.copy(
                         connectionState = ConnectionState.Connected(config.baseUrl, caps),
                         showSettingsDialog = false,
-                        bannerFeedback = "Connected to ${config.baseUrl}"
+                        lastSyncedAtLabel = formatNow(),
+                        bannerFeedback = "Connected to ${config.baseUrl} (${elapsedMs}ms)"
                     )
                 }
+                refreshConnectivityMemoryState()
                 recordEvent("Connected to ${config.baseUrl}")
                 refreshLiveData()
                 restartPollingLoop()
             }.onFailure { err ->
+                lastHostReachable = false
+                connectivityMemoryStore.recordTransportSample(
+                    signature = sig,
+                    succeeded = false,
+                    latencyMs = elapsedMs,
+                    wasDrop = true
+                )
                 _uiState.update {
                     it.copy(
                         connectionState = ConnectionState.Error(err.message ?: "Connection failed"),
                         bannerFeedback = "Connection failed: ${err.message}"
                     )
                 }
+                refreshConnectivityMemoryState()
                 recordEvent("Connection failed: ${err.message}")
             }
         }
@@ -1877,6 +1944,174 @@ class CommandCenterViewModel(application: Application) : AndroidViewModel(applic
         pushWidgetSummary()
     }
 
+    fun toggleBiometricBoundSigning(enabled: Boolean) {
+        configStore.setBiometricBoundSigningEnabled(enabled)
+        _uiState.update {
+            it.copy(
+                biometricBoundSigningEnabled = enabled,
+                bannerFeedback = if (enabled) {
+                    "Biometric gate enabled for approval signing."
+                } else {
+                    "Biometric-gated signing turned off."
+                }
+            )
+        }
+    }
+
+    fun toggleAutoHealConnectivity(enabled: Boolean) {
+        connectivityMemoryStore.setAutoHealEnabled(enabled)
+        refreshConnectivityMemoryState()
+        showBanner(if (enabled) "Adaptive auto-heal enabled." else "Adaptive auto-heal paused.")
+    }
+
+    fun resetConnectivityMemory() {
+        connectivityMemoryStore.clearAll()
+        refreshConnectivityMemoryState()
+        showBanner("Cleared learned connectivity memory.")
+    }
+
+    fun runSmartRemediation(silent: Boolean = false) {
+        viewModelScope.launch {
+            val startedMs = System.currentTimeMillis()
+            val snapshot = _uiState.value
+            val net = snapshot.hardwareSnapshot.network
+            val cfg = snapshot.serverConfig
+            val policy = AdaptiveConnectivityEngine.evaluatePolicy(
+                network = net,
+                hostConfigured = cfg.isConfigured,
+                hostReachable = lastHostReachable,
+                lastLatencyMs = lastProbeLatencyMs,
+                memoryStore = connectivityMemoryStore
+            )
+            val action = policy.recommendedAction
+            var recovered = false
+            var note = ""
+
+            when (action) {
+                RemediationAction.RESCAN_INTERFACES,
+                RemediationAction.PREFER_FALLBACK_TRANSPORT -> {
+                    refreshHardwareSnapshotSuspend(silent = true)
+                    val refreshed = _uiState.value.hardwareSnapshot.network
+                    recovered = refreshed.isConnected && refreshed.isValidatedInternet
+                    note = "${refreshed.primaryTransport} (${refreshed.availableTransports.size} standby)"
+                }
+                RemediationAction.TCP_HOST_PROBE -> {
+                    val lat = AdaptiveConnectivityEngine.probeTcpLatencyMs(cfg.host, cfg.port)
+                    lastProbeLatencyMs = lat
+                    lastHostReachable = lat != null
+                    recovered = lat != null
+                    note = if (lat != null) "TCP ${lat}ms" else "unreachable"
+                }
+                RemediationAction.RECONNECT_WITH_BACKOFF -> {
+                    if (cfg.isConfigured) {
+                        val res = client.fetchCapabilities(cfg)
+                        recovered = res.isSuccess
+                        lastHostReachable = recovered
+                        res.onSuccess { caps ->
+                            _uiState.update {
+                                it.copy(
+                                    connectionState = ConnectionState.Connected(cfg.baseUrl, caps),
+                                    lastSyncedAtLabel = formatNow()
+                                )
+                            }
+                            note = "reconnected"
+                        }.onFailure { note = it.message?.take(48) ?: "retry failed" }
+                    }
+                }
+                RemediationAction.THROTTLE_POLLING -> {
+                    val targetPoll = policy.recommendedPollSeconds.takeIf { it > 0 } ?: 30
+                    if (snapshot.pollIntervalSeconds in 1 until targetPoll) {
+                        setPollInterval(30)
+                    }
+                    recovered = true
+                    note = "poll throttled"
+                }
+                RemediationAction.BOOST_POLLING -> {
+                    recovered = true
+                    note = "link healthy"
+                }
+                RemediationAction.PROMPT_CAPTIVE_PORTAL -> {
+                    recovered = false
+                    note = "browser sign-in needed"
+                }
+                RemediationAction.PROMPT_VPN_TUNNEL -> {
+                    recovered = net.hasVpn || net.tailscaleIp != null
+                    note = if (recovered) "tunnel active" else "Tailscale/VPN offline"
+                }
+                RemediationAction.OFFLINE_STANDBY -> {
+                    recovered = true
+                    note = "using cached standby"
+                }
+            }
+
+            val durationMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(1L)
+            connectivityMemoryStore.recordRemediationOutcome(
+                transportSignature = net.transportSignature,
+                failureSignature = policy.activeFailure,
+                action = action,
+                recovered = recovered,
+                recoveryMs = durationMs,
+                note = note
+            )
+            refreshConnectivityMemoryState()
+            if (!silent) {
+                showBanner("Remediation '${action.label}': ${if (recovered) "OK" else "Needs attention"}${if (note.isNotBlank()) " · $note" else ""}")
+            }
+        }
+    }
+
+    fun buildVerifiedIncidentBundleText(): String {
+        val state = _uiState.value
+        val verification = signedAuditStore.verifyChain()
+        val auditSummary = "Verified: ${verification.verified} · Records: ${verification.recordCount} · Head: ${verification.headHashShort} · Signature failures: ${verification.signatureFailures}"
+        val driftText = state.baselines.values.joinToString("\n") { "- ${it.commandWireName} saved ${it.savedAt}" }
+        return IncidentBundleHelper.buildVerifiedIncidentBundle(
+            hostLabel = state.serverConfig.host.ifBlank { "Local/Preview" },
+            verifiedAuditSummary = auditSummary,
+            preflightReport = state.preflightReport,
+            connectivityMemory = state.connectivityMemory,
+            driftSummary = driftText,
+            diagnostic = state.lastDiagnostic,
+            applyPiiMask = true
+        )
+    }
+
+    fun exportVerifiedIncidentBundle() {
+        val bundle = buildVerifiedIncidentBundleText()
+        IncidentBundleHelper.shareTextFile(
+            context = getApplication(),
+            fileName = "verified-incident-bundle.md",
+            content = bundle
+        ).onSuccess {
+            showBanner("Opened share sheet for verified incident bundle.")
+        }.onFailure { err ->
+            showBanner("Could not export bundle: ${err.message}")
+        }
+    }
+
+    fun stageAiPatchReplacements(pairs: List<ReplacementPair>) {
+        if (pairs.isEmpty()) return
+        _uiState.update {
+            it.copy(
+                replacements = pairs,
+                bannerFeedback = "Staged ${pairs.size} AI-proposed exact-match replacement(s) for review."
+            )
+        }
+        selectTab(CommandTab.FILES)
+    }
+
+    private fun refreshConnectivityMemoryState() {
+        val s = _uiState.value
+        val mem = AdaptiveConnectivityEngine.buildSnapshot(
+            memoryStore = connectivityMemoryStore,
+            network = s.hardwareSnapshot.network,
+            hostConfigured = s.serverConfig.isConfigured,
+            hostReachable = lastHostReachable,
+            lastLatencyMs = lastProbeLatencyMs
+        )
+        _uiState.update { it.copy(connectivityMemory = mem) }
+    }
+
     fun pushWidgetSummary(activeProviderLabel: String = "Gemini") {
         val s = _uiState.value
         val hostPart = if (s.isLiveConnected) s.serverConfig.host else "Preview"
@@ -1914,6 +2149,7 @@ class CommandCenterViewModel(application: Application) : AndroidViewModel(applic
             )
             updated.copy(predictiveRecommendations = recomputePredictive(updated))
         }
+        refreshConnectivityMemoryState()
         if (!silent && _uiState.value.backupSettings.autoBackupOnUsbAttach && snap.usbDevices.any { it.isStorage }) {
             val usbTargets = _uiState.value.backupTargets.filter { it.enabled && it.kind == BackupTargetKind.USB_EXTERNAL }
             if (usbTargets.isNotEmpty()) {

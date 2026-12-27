@@ -23,21 +23,34 @@ class ServerConfigStore(context: Context) {
     fun load(): ServerConfig {
         val rawBearer = prefs.getString(KEY_AUTH_TOKEN, "") ?: ""
         val rawApproval = prefs.getString(KEY_APPROVAL_TOKEN, "") ?: ""
-        val bearer = KeystoreCipher.decrypt(rawBearer)
-        val approval = KeystoreCipher.decrypt(rawApproval)
+        val allowLegacy = !prefs.getBoolean(KEY_LEGACY_MIGRATED, false)
+        val bearer = KeystoreCipher.decrypt(rawBearer, allowLegacyPlaintext = allowLegacy)
+        val approval = KeystoreCipher.decrypt(rawApproval, allowLegacyPlaintext = allowLegacy)
 
-        if (rawBearer.isNotEmpty() && !KeystoreCipher.isEncrypted(rawBearer) && bearer.isNotEmpty()) {
-            prefs.edit().putString(KEY_AUTH_TOKEN, KeystoreCipher.encrypt(bearer)).apply()
+        val editor = prefs.edit()
+        var dirty = false
+        if (allowLegacy && rawBearer.isNotEmpty() && !KeystoreCipher.isEncrypted(rawBearer) && bearer.isNotEmpty()) {
+            editor.putString(KEY_AUTH_TOKEN, KeystoreCipher.encrypt(bearer))
+            dirty = true
         }
-        if (rawApproval.isNotEmpty() && !KeystoreCipher.isEncrypted(rawApproval) && approval.isNotEmpty()) {
-            prefs.edit().putString(KEY_APPROVAL_TOKEN, KeystoreCipher.encrypt(approval)).apply()
+        if (allowLegacy && rawApproval.isNotEmpty() && !KeystoreCipher.isEncrypted(rawApproval) && approval.isNotEmpty()) {
+            editor.putString(KEY_APPROVAL_TOKEN, KeystoreCipher.encrypt(approval))
+            dirty = true
         }
+        if (allowLegacy) {
+            editor.putBoolean(KEY_LEGACY_MIGRATED, true)
+            dirty = true
+        }
+        if (dirty) editor.apply()
 
         return ServerConfig(
             host = prefs.getString(KEY_HOST, "") ?: "",
             port = prefs.getInt(KEY_PORT, 3000),
             authToken = bearer,
-            approvalToken = approval
+            approvalToken = approval,
+            useTls = prefs.getBoolean(KEY_USE_TLS, false),
+            customCaPem = prefs.getString(KEY_CUSTOM_CA_PEM, "") ?: "",
+            spkiPinsCsv = prefs.getString(KEY_SPKI_PINS_CSV, "") ?: ""
         )
     }
 
@@ -47,6 +60,10 @@ class ServerConfigStore(context: Context) {
             .putInt(KEY_PORT, config.port)
             .putString(KEY_AUTH_TOKEN, KeystoreCipher.encrypt(config.authToken.trim()))
             .putString(KEY_APPROVAL_TOKEN, KeystoreCipher.encrypt(config.approvalToken.trim()))
+            .putBoolean(KEY_USE_TLS, config.useTls)
+            .putString(KEY_CUSTOM_CA_PEM, config.customCaPem.trim())
+            .putString(KEY_SPKI_PINS_CSV, config.spkiPinsCsv.trim())
+            .putBoolean(KEY_LEGACY_MIGRATED, true)
             .apply()
     }
 
@@ -76,8 +93,11 @@ class ServerConfigStore(context: Context) {
                                 label = label,
                                 host = host,
                                 port = o.optInt("port", 3000),
-                                authToken = KeystoreCipher.decrypt(o.optString("authTokenEnc", "")),
-                                approvalToken = KeystoreCipher.decrypt(o.optString("approvalTokenEnc", ""))
+                                authToken = KeystoreCipher.decrypt(o.optString("authTokenEnc", ""), allowLegacyPlaintext = !prefs.getBoolean(KEY_LEGACY_MIGRATED, false)),
+                                approvalToken = KeystoreCipher.decrypt(o.optString("approvalTokenEnc", ""), allowLegacyPlaintext = !prefs.getBoolean(KEY_LEGACY_MIGRATED, false)),
+                                useTls = o.optBoolean("useTls", false),
+                                customCaPem = o.optString("customCaPem", ""),
+                                spkiPinsCsv = o.optString("spkiPinsCsv", "")
                             )
                         )
                     }
@@ -97,6 +117,9 @@ class ServerConfigStore(context: Context) {
                     put("port", p.port)
                     put("authTokenEnc", KeystoreCipher.encrypt(p.authToken))
                     put("approvalTokenEnc", KeystoreCipher.encrypt(p.approvalToken))
+                    put("useTls", p.useTls)
+                    put("customCaPem", p.customCaPem)
+                    put("spkiPinsCsv", p.spkiPinsCsv)
                 }
             )
         }
@@ -233,12 +256,23 @@ class ServerConfigStore(context: Context) {
         prefs.edit().putBoolean(KEY_BG_MONITOR, enabled).apply()
     }
 
+    fun isBiometricBoundSigningEnabled(): Boolean = prefs.getBoolean(KEY_BIO_BOUND_SIGNING, false)
+
+    fun setBiometricBoundSigningEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_BIO_BOUND_SIGNING, enabled).apply()
+    }
+
     companion object {
-        private const val PREFS_NAME = "android_automation_ai_studio_cfg"
+        const val PREFS_NAME = "android_automation_ai_studio_cfg"
         private const val KEY_HOST = "host"
         private const val KEY_PORT = "port"
         private const val KEY_AUTH_TOKEN = "auth_token"
         private const val KEY_APPROVAL_TOKEN = "approval_token"
+        private const val KEY_USE_TLS = "use_tls"
+        private const val KEY_CUSTOM_CA_PEM = "custom_ca_pem"
+        private const val KEY_SPKI_PINS_CSV = "spki_pins_csv"
+        private const val KEY_LEGACY_MIGRATED = "keystore_legacy_migrated_v1"
+        private const val KEY_BIO_BOUND_SIGNING = "biometric_bound_signing_enabled"
         private const val KEY_VARIATION = "visual_variation"
         private const val KEY_POLL_SECONDS = "poll_interval_seconds"
         private const val KEY_PROFILES = "server_profiles"

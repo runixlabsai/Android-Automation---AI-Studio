@@ -6,12 +6,20 @@ import android.appwidget.AppWidgetProvider
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.graphics.Color
 import android.widget.RemoteViews
 import com.example.MainActivity
 import com.example.R
 import com.example.domain.GovernanceMonitorWorker
 
 class CommandCenterWidgetProvider : AppWidgetProvider() {
+
+    override fun onReceive(context: Context, intent: Intent) {
+        super.onReceive(context, intent)
+        if (intent.action == ACTION_WIDGET_REFRESH) {
+            refreshAllWidgets(context)
+        }
+    }
 
     override fun onUpdate(
         context: Context,
@@ -24,6 +32,18 @@ class CommandCenterWidgetProvider : AppWidgetProvider() {
     }
 
     companion object {
+        const val ACTION_WIDGET_REFRESH = "com.example.widget.ACTION_REFRESH"
+
+        fun resolveStatusColorHex(status: String): String {
+            val s = status.lowercase()
+            return when {
+                s.contains("unreachable") || s.contains("offline") || s.contains("fail") || s.contains("captive") -> "#FF5252"
+                s.contains("drift") || s.contains("degraded") || s.contains("backupdue") || s.contains("pending") && !s.contains("0 pending") -> "#FFB300"
+                s.contains("connected") || s.contains("ok") || s.contains("0 pending") -> "#00C853"
+                else -> "#E6EDF3"
+            }
+        }
+
         fun updateStatusSummary(context: Context, summary: String) {
             context.getSharedPreferences(GovernanceMonitorWorker.WIDGET_PREFS, Context.MODE_PRIVATE)
                 .edit()
@@ -46,18 +66,29 @@ class CommandCenterWidgetProvider : AppWidgetProvider() {
             val prefs = context.getSharedPreferences(GovernanceMonitorWorker.WIDGET_PREFS, Context.MODE_PRIVATE)
             val status = prefs.getString(GovernanceMonitorWorker.KEY_WIDGET_SUMMARY, null)
                 ?: "Preview · 0 pending · Gemini"
-            val intent = Intent(context, MainActivity::class.java).apply {
+            val openIntent = Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
             }
-            val pi = PendingIntent.getActivity(
+            val openPi = PendingIntent.getActivity(
                 context,
                 0,
-                intent,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val refreshIntent = Intent(context, CommandCenterWidgetProvider::class.java).apply {
+                action = ACTION_WIDGET_REFRESH
+            }
+            val refreshPi = PendingIntent.getBroadcast(
+                context,
+                1,
+                refreshIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
             val views = RemoteViews(context.packageName, R.layout.widget_command_center).apply {
                 setTextViewText(R.id.widget_status, status)
-                setOnClickPendingIntent(R.id.widget_root, pi)
+                setTextColor(R.id.widget_status, Color.parseColor(resolveStatusColorHex(status)))
+                setOnClickPendingIntent(R.id.widget_root, openPi)
+                setOnClickPendingIntent(R.id.widget_refresh_button, refreshPi)
             }
             appWidgetManager.updateAppWidget(appWidgetId, views)
         }

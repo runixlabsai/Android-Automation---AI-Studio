@@ -40,8 +40,20 @@ class AiProviderKeyStore(context: Context) {
 
     fun loadApiKey(provider: AiProvider): String {
         if (!provider.requiresApiKey) return ""
-        val raw = prefs.getString("key_${provider.id}", "") ?: ""
-        return KeystoreCipher.decrypt(raw)
+        val keyName = "key_${provider.id}"
+        val raw = prefs.getString(keyName, "") ?: ""
+        val allowLegacy = !prefs.getBoolean(KEY_LEGACY_MIGRATED, false)
+        val decrypted = KeystoreCipher.decrypt(raw, allowLegacyPlaintext = allowLegacy)
+        if (allowLegacy && raw.isNotEmpty() && !KeystoreCipher.isEncrypted(raw) && decrypted.isNotEmpty()) {
+            prefs.edit().putString(keyName, KeystoreCipher.encrypt(decrypted)).apply()
+        }
+        return decrypted
+    }
+
+    fun finalizeLegacyMigration() {
+        if (prefs.getBoolean(KEY_LEGACY_MIGRATED, false)) return
+        AiProvider.entries.filter { it.requiresApiKey }.forEach { loadApiKey(it) }
+        prefs.edit().putBoolean(KEY_LEGACY_MIGRATED, true).apply()
     }
 
     fun saveApiKey(provider: AiProvider, apiKey: String) {
@@ -263,5 +275,6 @@ class AiProviderKeyStore(context: Context) {
         private const val KEY_THREADS = "chat_threads"
         private const val KEY_THREAD_SUMMARIES = "chat_thread_summaries"
         private const val KEY_PROMPTS = "prompt_library"
+        private const val KEY_LEGACY_MIGRATED = "keystore_legacy_migrated_v1"
     }
 }

@@ -73,10 +73,12 @@ fun ServerSettingsDialog(
     profiles: List<ServerProfile> = emptyList(),
     activeProfileId: String? = null,
     backgroundMonitorEnabled: Boolean = false,
+    biometricBoundSigningEnabled: Boolean = false,
     onSaveProfile: (String, ServerConfig) -> Unit = { _, _ -> },
     onSwitchProfile: (ServerProfile) -> Unit = {},
     onDeleteProfile: (String) -> Unit = {},
     onToggleBackgroundMonitor: (Boolean) -> Unit = {},
+    onToggleBiometricBoundSigning: (Boolean) -> Unit = {},
     onDismiss: () -> Unit,
     onSaveAndConnect: (ServerConfig) -> Unit,
     onPollIntervalChange: (Int) -> Unit,
@@ -91,6 +93,10 @@ fun ServerSettingsDialog(
     var portText by remember(currentConfig) { mutableStateOf(currentConfig.port.toString()) }
     var authToken by remember(currentConfig) { mutableStateOf(currentConfig.authToken) }
     var approvalToken by remember(currentConfig) { mutableStateOf(currentConfig.approvalToken) }
+    var useTls by remember(currentConfig) { mutableStateOf(currentConfig.useTls) }
+    var customCaPem by remember(currentConfig) { mutableStateOf(currentConfig.customCaPem) }
+    var spkiPinsCsv by remember(currentConfig) { mutableStateOf(currentConfig.spkiPinsCsv) }
+    var showTlsSection by remember { mutableStateOf(currentConfig.hasTlsPinning || currentConfig.useTls) }
     var showBearer by remember { mutableStateOf(false) }
     var showApproval by remember { mutableStateOf(false) }
     var profileLabel by remember { mutableStateOf("") }
@@ -103,7 +109,20 @@ fun ServerSettingsDialog(
     val hostValid = host.isBlank() || TailscaleSecurity.isAllowedServerHost(host)
     val portValid = TailscaleSecurity.isValidPort(portInt)
     val bearerValid = authToken.length >= 32
-    val canConnect = host.isNotBlank() && hostValid && portValid && bearerValid
+    val tlsCandidate = ServerConfig(
+        host = host.trim(),
+        port = portInt,
+        authToken = authToken.trim(),
+        approvalToken = approvalToken.trim(),
+        useTls = useTls,
+        customCaPem = customCaPem.trim(),
+        spkiPinsCsv = spkiPinsCsv.trim()
+    )
+    val tlsPinError = remember(customCaPem, spkiPinsCsv, host) {
+        val pinCfg = tlsCandidate.toTlsPinConfig() ?: return@remember null
+        com.example.data.HttpClientPool.buildPinnedClient(pinCfg).exceptionOrNull()?.message
+    }
+    val canConnect = host.isNotBlank() && hostValid && portValid && bearerValid && tlsPinError == null
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(
@@ -146,7 +165,7 @@ fun ServerSettingsDialog(
                     )
                     if (host.isNotBlank() && portValid) {
                         IconButton(
-                            onClick = { copyToClipboard("http://${host.trim()}:$portInt") },
+                            onClick = { copyToClipboard("${if (tlsCandidate.effectiveUseTls) "https" else "http"}://${host.trim()}:$portInt") },
                             modifier = Modifier.testTag("copy_server_url_button")
                         ) {
                             Icon(
@@ -196,6 +215,21 @@ fun ServerSettingsDialog(
                         modifier = Modifier.testTag("settings_bg_monitor_switch")
                     )
                 }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(stringResource(R.string.biometric_signing_title), style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold), color = c.textPrimary)
+                        Text(stringResource(R.string.biometric_signing_desc), style = MaterialTheme.typography.labelSmall, color = c.textMuted)
+                    }
+                    Switch(
+                        checked = biometricBoundSigningEnabled,
+                        onCheckedChange = onToggleBiometricBoundSigning,
+                        modifier = Modifier.testTag("settings_bio_signing_switch")
+                    )
+                }
                 if (profiles.isNotEmpty()) {
                     Text("Saved Host Profiles", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold), color = c.textSecondary)
                     Row(
@@ -229,10 +263,7 @@ fun ServerSettingsDialog(
                     )
                     OutlinedButton(
                         onClick = {
-                            onSaveProfile(
-                                profileLabel,
-                                ServerConfig(host.trim(), portInt, authToken.trim(), approvalToken.trim())
-                            )
+                            onSaveProfile(profileLabel, tlsCandidate)
                             profileLabel = ""
                         },
                         enabled = profileLabel.isNotBlank() && host.isNotBlank(),
@@ -389,6 +420,62 @@ fun ServerSettingsDialog(
                     modifier = Modifier.fillMaxWidth()
                 )
 
+                OutlinedButton(
+                    onClick = { showTlsSection = !showTlsSection },
+                    border = BorderStroke(1.dp, if (tlsPinError != null) c.risk else if (tlsCandidate.hasTlsPinning) c.safe else c.border),
+                    modifier = Modifier.fillMaxWidth().testTag("toggle_tls_pinning_button")
+                ) {
+                    Text(
+                        if (showTlsSection) stringResource(R.string.tls_section_hide)
+                        else if (tlsCandidate.hasTlsPinning) stringResource(R.string.tls_section_active)
+                        else stringResource(R.string.tls_section_show),
+                        color = if (tlsPinError != null) c.risk else if (tlsCandidate.hasTlsPinning) c.safe else c.accent
+                    )
+                }
+                if (showTlsSection) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(stringResource(R.string.tls_require_https_title), style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold), color = c.textPrimary)
+                            Text(stringResource(R.string.tls_require_https_desc), style = MaterialTheme.typography.labelSmall, color = c.textMuted)
+                        }
+                        Switch(
+                            checked = useTls || tlsCandidate.hasTlsPinning,
+                            enabled = !tlsCandidate.hasTlsPinning,
+                            onCheckedChange = { useTls = it },
+                            modifier = Modifier.testTag("settings_use_tls_switch")
+                        )
+                    }
+                    OutlinedTextField(
+                        value = spkiPinsCsv,
+                        onValueChange = { spkiPinsCsv = it },
+                        label = { Text(stringResource(R.string.tls_spki_label)) },
+                        placeholder = { Text("sha256/base64...") },
+                        minLines = 1,
+                        maxLines = 3,
+                        isError = tlsPinError != null && spkiPinsCsv.isNotBlank(),
+                        modifier = Modifier.fillMaxWidth().testTag("settings_spki_pins_input")
+                    )
+                    OutlinedTextField(
+                        value = customCaPem,
+                        onValueChange = { customCaPem = it },
+                        label = { Text(stringResource(R.string.tls_ca_pem_label)) },
+                        placeholder = { Text("-----BEGIN CERTIFICATE-----") },
+                        minLines = 2,
+                        maxLines = 4,
+                        isError = tlsPinError != null && customCaPem.isNotBlank(),
+                        modifier = Modifier.fillMaxWidth().testTag("settings_ca_pem_input")
+                    )
+                    if (tlsPinError != null) {
+                        Text(tlsPinError, style = MaterialTheme.typography.labelSmall, color = c.risk)
+                    } else if (tlsCandidate.hasTlsPinning) {
+                        Text(stringResource(R.string.tls_pin_valid_msg), style = MaterialTheme.typography.labelSmall, color = c.safe)
+                    }
+                }
+
                 if (connectionState is ConnectionState.Error) {
                     Text(
                         text = connectionState.message,
@@ -399,16 +486,7 @@ fun ServerSettingsDialog(
 
                 Spacer(modifier = Modifier.height(4.dp))
                 Button(
-                    onClick = {
-                        onSaveAndConnect(
-                            ServerConfig(
-                                host = host.trim(),
-                                port = portInt,
-                                authToken = authToken.trim(),
-                                approvalToken = approvalToken.trim()
-                            )
-                        )
-                    },
+                    onClick = { onSaveAndConnect(tlsCandidate) },
                     enabled = canConnect && connectionState !is ConnectionState.Connecting,
                     shape = RoundedCornerShape(10.dp),
                     colors = ButtonDefaults.buttonColors(

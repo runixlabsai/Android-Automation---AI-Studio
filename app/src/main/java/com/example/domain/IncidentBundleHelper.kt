@@ -70,6 +70,62 @@ object IncidentBundleHelper {
         return if (applyPiiMask) PiiMasker.mask(raw).maskedText else raw
     }
 
+    /**
+     * Generates a single sanitized, tamper-evident incident bundle combining the verified audit
+     * chain status, preflight self-check report, baseline drift summary, and adaptive connectivity
+     * learning memory snapshot.
+     */
+    fun buildVerifiedIncidentBundle(
+        hostLabel: String,
+        verifiedAuditSummary: String,
+        preflightReport: PreflightReport?,
+        connectivityMemory: com.example.model.ConnectivityMemorySnapshot?,
+        driftSummary: String,
+        diagnostic: DiagnosticOutput? = null,
+        applyPiiMask: Boolean = true
+    ): String {
+        val raw = buildString {
+            val stamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss z", Locale.getDefault()).format(Date())
+            appendLine("# Verified Incident & Connectivity Bundle")
+            appendLine("Generated: $stamp")
+            appendLine("Host: ${hostLabel.ifBlank { "Local/Preview" }}")
+            appendLine()
+            appendLine("## Signed Audit Chain Integrity")
+            appendLine(verifiedAuditSummary.ifBlank { "No persisted audit records yet." })
+            appendLine()
+            if (preflightReport != null) {
+                appendLine("## Preflight Self-Check")
+                appendLine(preflightReport.toPlainTextReport())
+                appendLine()
+            }
+            if (connectivityMemory != null) {
+                val p = connectivityMemory.currentPolicy
+                appendLine("## Adaptive Connectivity & Memory")
+                appendLine("- Quality Tier: ${p.qualityTier.label} (${p.activeFailure.label})")
+                appendLine("- Recommended Action: ${p.recommendedAction.label}")
+                appendLine("- Reason: ${p.reason}")
+                appendLine("- Total Remediations Learned: ${connectivityMemory.totalRecoveriesLearned}/${connectivityMemory.totalRemediationsRun}")
+                connectivityMemory.profiles.take(8).forEach { prof ->
+                    appendLine("- ${prof.signature}: score ${prof.healthScore}/100, reliability ${prof.reliabilityPercent}%, ewma ${prof.ewmaLatencyMs.toInt()}ms")
+                }
+                appendLine()
+            }
+            if (driftSummary.isNotBlank()) {
+                appendLine("## Baseline Drift Summary")
+                appendLine(driftSummary.take(2500))
+                appendLine()
+            }
+            if (diagnostic != null) {
+                appendLine("## Diagnostic Snapshot (${diagnostic.command} · exit ${diagnostic.exitCode ?: "?"})")
+                appendLine("```")
+                appendLine(diagnostic.stdout.take(2500))
+                if (diagnostic.stderr.isNotBlank()) appendLine(diagnostic.stderr.take(1200))
+                appendLine("```")
+            }
+        }
+        return if (applyPiiMask) PiiMasker.mask(raw).maskedText else raw
+    }
+
     fun exportGraphJson(nodes: List<GraphNode>, edges: List<GraphEdge>): String {
         val root = JSONObject()
         val nArr = JSONArray()

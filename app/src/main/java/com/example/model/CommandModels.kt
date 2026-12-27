@@ -95,13 +95,31 @@ data class ServerConfig(
     val host: String = "",
     val port: Int = 3000,
     val authToken: String = "",
-    val approvalToken: String = ""
+    val approvalToken: String = "",
+    val useTls: Boolean = false,
+    val customCaPem: String = "",
+    val spkiPinsCsv: String = ""
 ) {
-    val baseUrl: String get() = "http://${host.trim()}:$port"
+    val parsedSpkiPins: List<String>
+        get() = spkiPinsCsv.split(',', '\n', ';').map { it.trim() }.filter { it.isNotEmpty() }
+    val hasTlsPinning: Boolean
+        get() = customCaPem.isNotBlank() || parsedSpkiPins.isNotEmpty()
+    val effectiveUseTls: Boolean
+        get() = useTls || hasTlsPinning
+    val baseUrl: String
+        get() = "${if (effectiveUseTls) "https" else "http"}://${host.trim()}:$port"
     val isConfigured: Boolean
         get() = host.isNotBlank() && authToken.length >= 32
     val hasApprovalToken: Boolean
         get() = approvalToken.length >= 32
+
+    fun toTlsPinConfig(): com.example.data.TlsPinConfig? =
+        if (!hasTlsPinning) null
+        else com.example.data.TlsPinConfig(
+            customCaPem = customCaPem.trim(),
+            pinnedHost = host.trim(),
+            spkiSha256Pins = parsedSpkiPins
+        )
 }
 
 data class ServerCapabilities(
