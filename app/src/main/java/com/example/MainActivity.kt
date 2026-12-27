@@ -54,6 +54,7 @@ class MainActivity : FragmentActivity() {
 
         // Configure Firebase App Check with launch intent BEFORE UI, ViewModels, or Firebase calls
         configureAppCheck(this, intent)
+        com.example.data.ServerCommanderClient.bindContext(this)
         AppShortcutManager.publishDefaultShortcuts(this)
         dispatchIncomingIntent(intent)
 
@@ -173,6 +174,7 @@ private fun AppAuthGate(commandViewModel: CommandCenterViewModel) {
     } else {
         val uid = user.uid
         val context = LocalContext.current
+        val vectorStore = remember(context) { com.example.data.EncryptedVectorIndexStore(context.applicationContext) }
         key(uid) {
             val omniViewModel: OmniChatViewModel = viewModel(
                 key = uid,
@@ -182,7 +184,8 @@ private fun AppAuthGate(commandViewModel: CommandCenterViewModel) {
                             userId = uid,
                             displayNameFallback = user.displayName ?: "Operator",
                             repository = OmniChatRepository(context.applicationContext),
-                            providerKeyStore = commandViewModel.providerKeyStore
+                            providerKeyStore = commandViewModel.providerKeyStore,
+                            encryptedVectorSearch = { q -> vectorStore.search(q, topK = 3, minScore = 0.12) }
                         )
                     }
                 }

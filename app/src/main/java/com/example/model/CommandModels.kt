@@ -98,14 +98,17 @@ data class ServerConfig(
     val approvalToken: String = "",
     val useTls: Boolean = false,
     val customCaPem: String = "",
-    val spkiPinsCsv: String = ""
+    val spkiPinsCsv: String = "",
+    val clientCertAlias: String = ""
 ) {
     val parsedSpkiPins: List<String>
         get() = spkiPinsCsv.split(',', '\n', ';').map { it.trim() }.filter { it.isNotEmpty() }
     val hasTlsPinning: Boolean
         get() = customCaPem.isNotBlank() || parsedSpkiPins.isNotEmpty()
+    val hasMtlsClientCert: Boolean
+        get() = clientCertAlias.isNotBlank()
     val effectiveUseTls: Boolean
-        get() = useTls || hasTlsPinning
+        get() = useTls || hasTlsPinning || hasMtlsClientCert || com.example.domain.TailscaleSecurity.isTailscaleMagicDns(host)
     val baseUrl: String
         get() = "${if (effectiveUseTls) "https" else "http"}://${host.trim()}:$port"
     val isConfigured: Boolean
@@ -114,11 +117,12 @@ data class ServerConfig(
         get() = approvalToken.length >= 32
 
     fun toTlsPinConfig(): com.example.data.TlsPinConfig? =
-        if (!hasTlsPinning) null
+        if (!hasTlsPinning && !hasMtlsClientCert) null
         else com.example.data.TlsPinConfig(
             customCaPem = customCaPem.trim(),
             pinnedHost = host.trim(),
-            spkiSha256Pins = parsedSpkiPins
+            spkiSha256Pins = parsedSpkiPins,
+            clientCertAlias = clientCertAlias.trim()
         )
 }
 

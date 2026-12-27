@@ -41,7 +41,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -87,8 +89,11 @@ fun ServerSettingsDialog(
 ) {
     val c = CommandColors
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val tokenTitle = stringResource(R.string.biometric_token_title)
     val copyToClipboard = rememberClipboardCopier()
+    var doctorRunning by remember { mutableStateOf(false) }
+    var doctorReport by remember { mutableStateOf<com.example.domain.ConnectionDoctorReport?>(null) }
     var host by remember(currentConfig) { mutableStateOf(currentConfig.host.ifBlank { localTailscaleIp ?: "" }) }
     var portText by remember(currentConfig) { mutableStateOf(currentConfig.port.toString()) }
     var authToken by remember(currentConfig) { mutableStateOf(currentConfig.authToken) }
@@ -96,7 +101,8 @@ fun ServerSettingsDialog(
     var useTls by remember(currentConfig) { mutableStateOf(currentConfig.useTls) }
     var customCaPem by remember(currentConfig) { mutableStateOf(currentConfig.customCaPem) }
     var spkiPinsCsv by remember(currentConfig) { mutableStateOf(currentConfig.spkiPinsCsv) }
-    var showTlsSection by remember { mutableStateOf(currentConfig.hasTlsPinning || currentConfig.useTls) }
+    var clientCertAlias by remember(currentConfig) { mutableStateOf(currentConfig.clientCertAlias) }
+    var showTlsSection by remember { mutableStateOf(currentConfig.hasTlsPinning || currentConfig.hasMtlsClientCert || currentConfig.useTls) }
     var showBearer by remember { mutableStateOf(false) }
     var showApproval by remember { mutableStateOf(false) }
     var profileLabel by remember { mutableStateOf("") }
@@ -116,9 +122,11 @@ fun ServerSettingsDialog(
         approvalToken = approvalToken.trim(),
         useTls = useTls,
         customCaPem = customCaPem.trim(),
-        spkiPinsCsv = spkiPinsCsv.trim()
+        spkiPinsCsv = spkiPinsCsv.trim(),
+        clientCertAlias = clientCertAlias.trim()
     )
-    val tlsPinError = remember(customCaPem, spkiPinsCsv, host) {
+    val tlsPinError = remember(customCaPem, spkiPinsCsv, host, clientCertAlias) {
+        if (customCaPem.isBlank() && spkiPinsCsv.isBlank()) return@remember null
         val pinCfg = tlsCandidate.toTlsPinConfig() ?: return@remember null
         com.example.data.HttpClientPool.buildPinnedClient(pinCfg).exceptionOrNull()?.message
     }
@@ -331,10 +339,14 @@ fun ServerSettingsDialog(
                             portText = parsedPort.toString()
                         }
                     },
-                    label = { Text("Tailscale IPv4 or 127.0.0.1") },
+                    label = { Text("Tailscale IPv4, *.ts.net, or 127.0.0.1") },
                     isError = !hostValid,
                     supportingText = {
-                        if (!hostValid) Text("Must be 100.64.0.0/10 or loopback.", color = c.risk)
+                        if (!hostValid) {
+                            Text("Must be 100.64.0.0/10, *.ts.net, or loopback.", color = c.risk)
+                        } else if (TailscaleSecurity.isTailscaleMagicDns(host)) {
+                            Text("MagicDNS detected — HTTPS/TLS enforced automatically.", color = c.safe)
+                        }
                     },
                     singleLine = true,
                     modifier = Modifier
@@ -474,6 +486,64 @@ fun ServerSettingsDialog(
                     } else if (tlsCandidate.hasTlsPinning) {
                         Text(stringResource(R.string.tls_pin_valid_msg), style = MaterialTheme.typography.labelSmall, color = c.safe)
                     }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "mTLS Client Certificate (KeyChain)",
+                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = c.textPrimary
+                            )
+                            Text(
+                                if (clientCertAlias.isNotBlank()) "Bound alias: $clientCertAlias"
+                                else "Optional hardware/PKCS#12 cert for mutual TLS proxies.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (clientCertAlias.isNotBlank()) c.safe else c.textMuted
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            if (clientCertAlias.isNotBlank()) {
+                                TextButton(
+                                    onClick = {
+                                        com.example.domain.ClientCertificateHelper.clearCache(clientCertAlias)
+                                        clientCertAlias = ""
+                                    },
+                                    modifier = Modifier.testTag("settings_mtls_clear_button")
+                                ) {
+                                    Text("Clear", color = c.risk, style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    val activity = context as? android.app.Activity
+                                    if (activity != null) {
+                                        com.example.domain.ClientCertificateHelper.chooseClientCertificate(
+                                            activity = activity,
+                                            host = host.trim(),
+                                            port = portInt,
+                                            preselectedAlias = clientCertAlias
+                                        ) { alias ->
+                                            if (!alias.isNullOrBlank()) {
+                                                clientCertAlias = alias
+                                                useTls = true
+                                            }
+                                        }
+                                    }
+                                },
+                                border = BorderStroke(1.dp, if (clientCertAlias.isNotBlank()) c.safe else c.border),
+                                modifier = Modifier.testTag("settings_mtls_pick_button")
+                            ) {
+                                Text(
+                                    if (clientCertAlias.isNotBlank()) "Change" else "Select",
+                                    color = if (clientCertAlias.isNotBlank()) c.safe else c.accent,
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                        }
+                    }
                 }
 
                 if (connectionState is ConnectionState.Error) {
@@ -482,6 +552,100 @@ fun ServerSettingsDialog(
                         style = MaterialTheme.typography.bodySmall,
                         color = c.risk
                     )
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        doctorRunning = true
+                        scope.launch {
+                            doctorReport = com.example.domain.ConnectionDoctor.diagnose(
+                                host = host.trim(),
+                                port = portInt,
+                                useTls = tlsCandidate.effectiveUseTls,
+                                configuredPinsCsv = spkiPinsCsv
+                            )
+                            doctorRunning = false
+                        }
+                    },
+                    enabled = !doctorRunning && host.isNotBlank() && portInt > 0,
+                    border = BorderStroke(1.dp, c.accent),
+                    modifier = Modifier.fillMaxWidth().testTag("settings_connection_doctor_button")
+                ) {
+                    Text(
+                        if (doctorRunning) "Running Connection Doctor…" else "Run Connection Doctor (DNS · TCP · TLS)",
+                        color = c.accent
+                    )
+                }
+                doctorReport?.let { doc ->
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(c.bg)
+                            .border(1.dp, if (doc.overallOk) c.safe else c.warn, RoundedCornerShape(8.dp))
+                            .padding(10.dp)
+                            .testTag("settings_doctor_report"),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            doc.headline,
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                            color = if (doc.overallOk) c.safe else c.warn
+                        )
+                        doc.steps.forEach { step ->
+                            val latSuffix = step.latencyMs?.let { " (${it}ms)" } ?: ""
+                            Text(
+                                "${if (step.passed) "✓" else "✗"} ${step.stage}: ${step.detail}$latSuffix",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (step.passed) c.textSecondary else c.risk
+                            )
+                        }
+                        doc.tlsCertInfo?.let { cert ->
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(c.surfaceElevated)
+                                    .padding(8.dp)
+                                    .testTag("settings_doctor_tls_cert_card"),
+                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Text(
+                                    when {
+                                        cert.expired -> "TLS Cert: EXPIRED"
+                                        cert.needsRotation -> "TLS Cert: Rotate in ${cert.daysRemaining} day(s)"
+                                        else -> "TLS Cert: Valid (${cert.daysRemaining} day(s) remaining)"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = if (cert.expired || cert.pinMatchesConfigured == false) c.risk else if (cert.needsRotation) c.warn else c.safe
+                                )
+                                Text(cert.mtlsNote, style = MaterialTheme.typography.labelSmall, color = c.textSecondary)
+                                Text(
+                                    "SPKI: ${cert.spkiPinSha256}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = c.textMuted
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    TextButton(
+                                        onClick = { copyToClipboard(cert.spkiPinSha256) },
+                                        modifier = Modifier.testTag("settings_doctor_copy_pin_button")
+                                    ) {
+                                        Text("Copy Pin", color = c.accent, style = MaterialTheme.typography.labelSmall)
+                                    }
+                                    TextButton(
+                                        onClick = {
+                                            spkiPinsCsv = cert.spkiPinSha256
+                                            showTlsSection = true
+                                        },
+                                        modifier = Modifier.testTag("settings_doctor_apply_pin_button")
+                                    ) {
+                                        Text("Use as SPKI Pin", color = c.safe, style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                            }
+                        }
+                        Text(doc.remediationTip, style = MaterialTheme.typography.labelSmall, color = c.textMuted)
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(4.dp))

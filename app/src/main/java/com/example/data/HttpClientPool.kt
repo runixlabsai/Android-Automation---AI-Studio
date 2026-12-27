@@ -28,10 +28,13 @@ import kotlin.random.Random
 data class TlsPinConfig(
     val customCaPem: String = "",
     val pinnedHost: String = "",
-    val spkiSha256Pins: List<String> = emptyList()
+    val spkiSha256Pins: List<String> = emptyList(),
+    val clientCertAlias: String = ""
 ) {
     val isConfigured: Boolean
-        get() = customCaPem.isNotBlank() || (pinnedHost.isNotBlank() && spkiSha256Pins.isNotEmpty())
+        get() = customCaPem.isNotBlank() ||
+            (pinnedHost.isNotBlank() && spkiSha256Pins.isNotEmpty()) ||
+            clientCertAlias.isNotBlank()
 }
 
 /**
@@ -57,29 +60,33 @@ object HttpClientPool {
         connectMs: Long,
         readMs: Long,
         writeMs: Long = readMs,
-        tlsPinConfig: TlsPinConfig? = null
+        tlsPinConfig: TlsPinConfig? = null,
+        clientKeyManager: javax.net.ssl.KeyManager? = null
     ): OkHttpClient {
         val builder = baseClient.newBuilder()
             .connectTimeout(connectMs, TimeUnit.MILLISECONDS)
             .readTimeout(readMs, TimeUnit.MILLISECONDS)
             .writeTimeout(writeMs, TimeUnit.MILLISECONDS)
-        if (tlsPinConfig != null && tlsPinConfig.isConfigured) {
-            applyTlsPinConfig(builder, tlsPinConfig)
+        if ((tlsPinConfig != null && tlsPinConfig.isConfigured) || clientKeyManager != null) {
+            applyTlsPinConfig(builder, tlsPinConfig ?: TlsPinConfig(), clientKeyManager)
         }
         return builder.build()
     }
 
     /**
-     * Validates a custom PEM certificate and/or SPKI SHA-256 pin configuration without mutating
-     * the global [baseClient]. Returns an [OkHttpClient] scoped strictly to the configured trust.
+     * Validates a custom PEM certificate, mTLS client KeyManager, and/or SPKI SHA-256 pin configuration
+     * without mutating the global [baseClient]. Returns an [OkHttpClient] scoped strictly to the configured trust.
      */
     fun buildPinnedClient(
         tlsPinConfig: TlsPinConfig,
         connectMs: Long = 10_000L,
-        readMs: Long = 20_000L
+        readMs: Long = 20_000L,
+        clientKeyManager: javax.net.ssl.KeyManager? = null
     ): Result<OkHttpClient> = runCatching {
-        require(tlsPinConfig.isConfigured) { "Provide a PEM certificate or a pinned host with SHA-256 SPKI pin." }
-        clientWithTimeouts(connectMs, readMs, readMs, tlsPinConfig)
+        require(tlsPinConfig.isConfigured || clientKeyManager != null) {
+            "Provide a PEM certificate, mTLS client cert, or a pinned host with SHA-256 SPKI pin."
+        }
+        clientWithTimeouts(connectMs, readMs, readMs, tlsPinConfig, clientKeyManager)
     }
 
     fun computeSpkiSha256Pin(certificate: X509Certificate): String {
@@ -99,22 +106,36 @@ object HttpClientPool {
         return normalized
     }
 
-    private fun applyTlsPinConfig(builder: OkHttpClient.Builder, cfg: TlsPinConfig) {
-        if (cfg.customCaPem.isNotBlank()) {
-            val cf = CertificateFactory.getInstance("X.509")
-            val certs = ByteArrayInputStream(cfg.customCaPem.toByteArray(Charsets.UTF_8)).use { input ->
-                cf.generateCertificates(input).filterIsInstance<X509Certificate>()
+    private fun applyTlsPinConfig(
+        builder: OkHttpClient.Builder,
+        cfg: TlsPinConfig,
+        clientKeyManager: javax.net.ssl.KeyManager? = null
+    ) {
+        val needCustomSsl = cfg.customCaPem.isNotBlank() || clientKeyManager != null
+        if (needCustomSsl) {
+            val trustManager: X509TrustManager = if (cfg.customCaPem.isNotBlank()) {
+                val cf = CertificateFactory.getInstance("X.509")
+                val certs = ByteArrayInputStream(cfg.customCaPem.toByteArray(Charsets.UTF_8)).use { input ->
+                    cf.generateCertificates(input).filterIsInstance<X509Certificate>()
+                }
+                require(certs.isNotEmpty()) { "No valid X.509 certificates found in PEM input." }
+                val ks = KeyStore.getInstance(KeyStore.getDefaultType()).apply { load(null, null) }
+                certs.forEachIndexed { idx, cert -> ks.setCertificateEntry("custom_ca_$idx", cert) }
+                val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
+                    init(ks)
+                }
+                tmf.trustManagers.filterIsInstance<X509TrustManager>().firstOrNull()
+                    ?: error("No X509TrustManager available for custom CA.")
+            } else {
+                val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
+                    init(null as KeyStore?)
+                }
+                tmf.trustManagers.filterIsInstance<X509TrustManager>().firstOrNull()
+                    ?: error("No default X509TrustManager available for mTLS.")
             }
-            require(certs.isNotEmpty()) { "No valid X.509 certificates found in PEM input." }
-            val ks = KeyStore.getInstance(KeyStore.getDefaultType()).apply { load(null, null) }
-            certs.forEachIndexed { idx, cert -> ks.setCertificateEntry("custom_ca_$idx", cert) }
-            val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
-                init(ks)
-            }
-            val trustManager = tmf.trustManagers.filterIsInstance<X509TrustManager>().firstOrNull()
-                ?: error("No X509TrustManager available for custom CA.")
+            val keyManagers = clientKeyManager?.let { arrayOf(it) }
             val sslContext = SSLContext.getInstance("TLS").apply {
-                init(null, arrayOf(trustManager), null)
+                init(keyManagers, arrayOf(trustManager), null)
             }
             builder.sslSocketFactory(sslContext.socketFactory, trustManager)
         }

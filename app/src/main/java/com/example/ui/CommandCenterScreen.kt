@@ -185,6 +185,7 @@ fun CommandCenterScreen(
     var localVaultSubTab by remember { mutableStateOf(VaultSubTab.MCP) }
     var pendingZlibExportLabel by remember { mutableStateOf("archive") }
     var pendingZlibExportPayload by remember { mutableStateOf("") }
+    var importedRecoveryKitJson by remember { mutableStateOf<String?>(null) }
 
     val activeVaultSubTab = omniState?.activeSubTab ?: localVaultSubTab
     val selectVaultSubTab: (VaultSubTab) -> Unit = { sub ->
@@ -281,6 +282,30 @@ fun CommandCenterScreen(
         }
     }
 
+    LaunchedEffect(state.pendingAutoVaultSubTab) {
+        val sub = state.pendingAutoVaultSubTab ?: return@LaunchedEffect
+        selectVaultSubTab(sub)
+        viewModel.clearPendingAutoVaultSubTab()
+    }
+
+    LaunchedEffect(Unit) {
+        governanceViewModel.refreshOfflineVaultSnapshot()
+    }
+
+    LaunchedEffect(omniState?.notes, omniState?.graphNodes, state.playbooks) {
+        val hasNotesOrNodes = omniState != null && (omniState.notes.isNotEmpty() || omniState.graphNodes.isNotEmpty())
+        if (hasNotesOrNodes || state.playbooks.isNotEmpty()) {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                com.example.data.OfflineVaultCacheStore(context.applicationContext).saveSnapshot(
+                    notes = omniState?.notes.orEmpty(),
+                    graphNodes = omniState?.graphNodes.orEmpty(),
+                    playbooks = state.playbooks
+                )
+            }
+            governanceViewModel.refreshOfflineVaultSnapshot()
+        }
+    }
+
     val shareIncidentBundle: () -> Unit = {
         val diffText = state.diffLines.joinToString("\n") { "${it.kind.name}: ${it.text}" }
         val latestAi = omniState?.chatMessages?.lastOrNull { it.role == "model" }?.content.orEmpty()
@@ -317,6 +342,13 @@ fun CommandCenterScreen(
             }
         }
     }
+    val recoveryKitPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            viewModel.loadTextFromUriIntoCallback(uri) { _, content ->
+                importedRecoveryKitJson = content
+            }
+        }
+    }
     val exportFileLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
         uri?.let { viewModel.savePatchedFileToUri(it) }
     }
@@ -346,7 +378,8 @@ fun CommandCenterScreen(
     val cards = remember(
         state.activeTab, state.filterQuery, state.previewLoadedAt,
         state.connectionState, state.localTailscaleIp, state.statusSnapshot,
-        state.pendingJobs, state.localPreviewJobs, state.auditEntries, state.sessionEvents
+        state.pendingJobs, state.localPreviewJobs, state.auditEntries, state.sessionEvents,
+        state.backupTargets, state.backupSettings, state.auditChainStatus
     ) { viewModel.cardsForTab(state) }
 
     val paletteActions = remember(
@@ -1046,7 +1079,35 @@ fun CommandCenterScreen(
                                                     },
                                                     onInspectHealth = governanceViewModel::inspectDeviceHealth,
                                                     onVerifyMerkleRoot = governanceViewModel::verifyMerkleAuditRoot,
-                                                    onExportMerkleBundle = governanceViewModel::exportMerkleProofBundle
+                                                    onExportMerkleBundle = governanceViewModel::exportMerkleProofBundle,
+                                                    playbookName = state.playbooks.firstOrNull()?.name,
+                                                    onRunQuorumPlaybook = state.playbooks.firstOrNull()?.let { pb ->
+                                                        {
+                                                            val q = govState.fleetQuorumReport
+                                                            val healthy = q?.healthyNodes ?: 0
+                                                            val total = q?.totalNodes ?: state.serverProfiles.size
+                                                            viewModel.recordSignedAuditEvent(
+                                                                event = "quorum_playbook",
+                                                                summary = "${pb.name} ($healthy/$total healthy)"
+                                                            )
+                                                            runPlaybook(pb)
+                                                        }
+                                                    },
+                                                    onToggleVectorAutoSync = governanceViewModel::setVectorAutoSyncEnabled,
+                                                    onRunVectorSyncNow = governanceViewModel::runVectorAutoSyncNow,
+                                                    onRefreshOfflineVault = governanceViewModel::refreshOfflineVaultSnapshot,
+                                                    onGenerateRecoveryKit = { pass ->
+                                                        governanceViewModel.generateBackupRecoveryKit(
+                                                            escrowPassphrase = pass,
+                                                            verificationAnchor = state.serverConfig.host
+                                                        )
+                                                    },
+                                                    onVerifyRecoveryKit = governanceViewModel::verifyRecoveryKitPassphrase,
+                                                    onShareRecoveryKit = governanceViewModel::shareRecoveryKit,
+                                                    onImportRecoveryKit = { recoveryKitPicker.launch(arrayOf("application/json", "text/*", "*/*")) },
+                                                    onRunFleetDoctorSweep = {
+                                                        governanceViewModel.runFleetConnectionDoctorSweep(state.serverProfiles)
+                                                    }
                                                 )
                                             }
                                         }
@@ -1075,7 +1136,10 @@ fun CommandCenterScreen(
                                                 onOpenAbacDialog = { showAbacDialog = true },
                                                 onNotify = viewModel::showBanner
                                             )
-                                        } else LocalModeCloudCard(onRequestSignIn = onRequestSignIn)
+                                        } else com.example.ui.screens.OfflineVaultNotesView(
+                                            snapshot = govState.offlineVaultSnapshot,
+                                            onRequestSignIn = onRequestSignIn
+                                        )
                                         VaultSubTab.EXTRACT -> if (omniViewModel != null && omniState != null) {
                                             BatchExtractionSection(
                                                 title = omniState.extractionTitle,
@@ -1125,7 +1189,10 @@ fun CommandCenterScreen(
                                                 onOpenExtractor = { selectVaultSubTab(VaultSubTab.EXTRACT) },
                                                 onNotify = viewModel::showBanner
                                             )
-                                        } else LocalModeCloudCard(onRequestSignIn = onRequestSignIn)
+                                        } else com.example.ui.screens.OfflineVaultGraphView(
+                                            snapshot = govState.offlineVaultSnapshot,
+                                            onRequestSignIn = onRequestSignIn
+                                        )
                                     }
                                 }
                             }
@@ -1633,6 +1700,16 @@ fun CommandCenterScreen(
             onRunChecks = { viewModel.runPreflightSelfCheck() },
             onNotify = viewModel::showBanner,
             onDismiss = viewModel::dismissPreflightDialog
+        )
+    }
+    importedRecoveryKitJson?.let { kitJson ->
+        com.example.ui.screens.RecoveryKitImportDialog(
+            kitJson = kitJson,
+            onDismiss = { importedRecoveryKitJson = null },
+            onApplyRecoveredSecret = { recovered ->
+                viewModel.saveBackupEncryptionPassphrase(recovered.backupSecret)
+                viewModel.showBanner("Recovered backup secret applied (checksum ${recovered.checksumCode}).")
+            }
         )
     }
 }

@@ -491,18 +491,34 @@ class ServerCommanderClient {
 
     private fun resolveClient(config: ServerConfig): okhttp3.OkHttpClient {
         val pinCfg = config.toTlsPinConfig() ?: return commanderHttpClient
-        val cacheKey = "${config.host.trim()}|${config.customCaPem.hashCode()}|${config.spkiPinsCsv.trim()}"
+        val cacheKey = "${config.host.trim()}|${config.customCaPem.hashCode()}|${config.spkiPinsCsv.trim()}|${config.clientCertAlias.trim()}"
         pinnedClients[cacheKey]?.let { return it }
-        val built = HttpClientPool.buildPinnedClient(pinCfg, connectMs = 5_000L, readMs = 10_000L)
-            .getOrThrow()
+        val keyManager = if (config.hasMtlsClientCert) {
+            val ctx = appContextRef
+            if (ctx != null) {
+                com.example.domain.ClientCertificateHelper.loadKeyManager(ctx, config.clientCertAlias).getOrNull()
+            } else null
+        } else null
+        val built = HttpClientPool.buildPinnedClient(
+            tlsPinConfig = pinCfg,
+            connectMs = 5_000L,
+            readMs = 10_000L,
+            clientKeyManager = keyManager
+        ).getOrThrow()
         pinnedClients[cacheKey] = built
         return built
     }
 
-    private companion object {
-        val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
-        val commanderHttpClient by lazy { HttpClientPool.clientWithTimeouts(5_000L, 10_000L) }
-        val pinnedClients = java.util.concurrent.ConcurrentHashMap<String, okhttp3.OkHttpClient>()
+    companion object {
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private val commanderHttpClient by lazy { HttpClientPool.clientWithTimeouts(5_000L, 10_000L) }
+        private val pinnedClients = java.util.concurrent.ConcurrentHashMap<String, okhttp3.OkHttpClient>()
+        @Volatile
+        private var appContextRef: android.content.Context? = null
+
+        fun bindContext(context: android.content.Context) {
+            appContextRef = context.applicationContext
+        }
     }
 
     class HttpStatusException(val statusCode: Int, message: String) : IllegalStateException(message)

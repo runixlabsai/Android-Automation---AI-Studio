@@ -165,7 +165,8 @@ class OmniChatViewModel(
     private val repository: OmniChatRepository,
     private val providerKeyStore: AiProviderKeyStore,
     private val aiService: OmniChatAiService = OmniChatAiService(),
-    private val multiProviderClient: MultiProviderAiClient = MultiProviderAiClient()
+    private val multiProviderClient: MultiProviderAiClient = MultiProviderAiClient(),
+    private val encryptedVectorSearch: ((String) -> List<com.example.data.VectorSearchHit>)? = null
 ) : ViewModel() {
 
     private var mcpComponentsProvider: () -> List<McpComponent> = { emptyList() }
@@ -1212,7 +1213,28 @@ class OmniChatViewModel(
         query: String
     ): Pair<String, List<String>> {
         val result = SemanticRagEngine.retrieve(query, state.notes, state.graphNodes)
-        return result.contextText to result.citations
+        val existingTitlesLower = result.citations.map { it.lowercase() }.toSet()
+        val vectorHits = runCatching {
+            encryptedVectorSearch?.invoke(query).orEmpty()
+        }.getOrDefault(emptyList())
+            .filter { hit ->
+                hit.score >= 0.12 &&
+                    existingTitlesLower.none { existing -> existing.contains(hit.title.lowercase()) }
+            }
+            .take(3)
+        if (vectorHits.isEmpty()) {
+            return result.contextText to result.citations
+        }
+        val vecContext = vectorHits.joinToString("\n") { hit ->
+            "[VEC:${hit.sourceType}] ${hit.title}: ${hit.preview}"
+        }
+        val combinedContext = if (result.contextText.isBlank()) {
+            vecContext
+        } else {
+            "${result.contextText}\n$vecContext"
+        }
+        val vecCitations = vectorHits.map { hit -> "[VEC:${hit.sourceType}] ${hit.title}" }
+        return combinedContext to (result.citations + vecCitations)
     }
 
     companion object {

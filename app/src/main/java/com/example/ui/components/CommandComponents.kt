@@ -276,7 +276,7 @@ fun CommandHeroSummaryCard(
                 tone = if (isLiveConnected) BadgeTone.SAFE else BadgeTone.WARN
             )
             StatusBadgePill(
-                text = "v1.3.0-ai-studio",
+                text = "v1.5.0-ai-studio",
                 tone = BadgeTone.ACCENT
             )
         }

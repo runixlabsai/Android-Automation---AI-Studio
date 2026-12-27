@@ -50,7 +50,8 @@ class ServerConfigStore(context: Context) {
             approvalToken = approval,
             useTls = prefs.getBoolean(KEY_USE_TLS, false),
             customCaPem = prefs.getString(KEY_CUSTOM_CA_PEM, "") ?: "",
-            spkiPinsCsv = prefs.getString(KEY_SPKI_PINS_CSV, "") ?: ""
+            spkiPinsCsv = prefs.getString(KEY_SPKI_PINS_CSV, "") ?: "",
+            clientCertAlias = prefs.getString(KEY_CLIENT_CERT_ALIAS, "") ?: ""
         )
     }
 
@@ -63,6 +64,7 @@ class ServerConfigStore(context: Context) {
             .putBoolean(KEY_USE_TLS, config.useTls)
             .putString(KEY_CUSTOM_CA_PEM, config.customCaPem.trim())
             .putString(KEY_SPKI_PINS_CSV, config.spkiPinsCsv.trim())
+            .putString(KEY_CLIENT_CERT_ALIAS, config.clientCertAlias.trim())
             .putBoolean(KEY_LEGACY_MIGRATED, true)
             .apply()
     }
@@ -97,7 +99,8 @@ class ServerConfigStore(context: Context) {
                                 approvalToken = KeystoreCipher.decrypt(o.optString("approvalTokenEnc", ""), allowLegacyPlaintext = !prefs.getBoolean(KEY_LEGACY_MIGRATED, false)),
                                 useTls = o.optBoolean("useTls", false),
                                 customCaPem = o.optString("customCaPem", ""),
-                                spkiPinsCsv = o.optString("spkiPinsCsv", "")
+                                spkiPinsCsv = o.optString("spkiPinsCsv", ""),
+                                clientCertAlias = o.optString("clientCertAlias", "")
                             )
                         )
                     }
@@ -120,6 +123,7 @@ class ServerConfigStore(context: Context) {
                     put("useTls", p.useTls)
                     put("customCaPem", p.customCaPem)
                     put("spkiPinsCsv", p.spkiPinsCsv)
+                    put("clientCertAlias", p.clientCertAlias)
                 }
             )
         }
@@ -271,6 +275,7 @@ class ServerConfigStore(context: Context) {
         private const val KEY_USE_TLS = "use_tls"
         private const val KEY_CUSTOM_CA_PEM = "custom_ca_pem"
         private const val KEY_SPKI_PINS_CSV = "spki_pins_csv"
+        private const val KEY_CLIENT_CERT_ALIAS = "client_cert_alias"
         private const val KEY_LEGACY_MIGRATED = "keystore_legacy_migrated_v1"
         private const val KEY_BIO_BOUND_SIGNING = "biometric_bound_signing_enabled"
         private const val KEY_VARIATION = "visual_variation"

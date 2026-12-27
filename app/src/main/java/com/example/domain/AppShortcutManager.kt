@@ -45,7 +45,7 @@ object AppShortcutManager {
             shortLabel = "BT/BLE Audit",
             longLabel = "Run Bluetooth & BLE Security Audit",
             playbookId = "sc_bt_device_audit",
-            tabWire = "CONNECTIONS"
+            tabWire = "VAULT_IO"
         ),
         ShortcutSpec(
             id = "sc_preflight",

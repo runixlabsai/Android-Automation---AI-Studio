@@ -56,8 +56,19 @@ object TailscaleSecurity {
         return normalized == "127.0.0.1" || normalized == "localhost"
     }
 
+    private val MAGIC_DNS_PATTERN = Regex(
+        """^(?=.{8,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+ts\.net\.?$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    fun isTailscaleMagicDns(value: String): Boolean {
+        val normalized = value.trim().lowercase().removeSuffix(".")
+        if (normalized.isEmpty() || normalized.contains("..")) return false
+        return MAGIC_DNS_PATTERN.matches(normalized)
+    }
+
     fun isAllowedServerHost(value: String): Boolean =
-        isTailscaleIPv4(value) || isLoopbackHost(value)
+        isTailscaleIPv4(value) || isLoopbackHost(value) || isTailscaleMagicDns(value)
 
     fun isValidPort(port: Int): Boolean = port in 1024..65535
 

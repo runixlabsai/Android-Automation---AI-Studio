@@ -1,6 +1,6 @@
 {
   "name": "Android Automation",
-  "description": "Android Automation (v1.4.0-ai-studio): Native Kotlin & Jetpack Compose edition featuring Command Center, adaptive connectivity memory, Gemini AI Ops governance & triage hub, terminal approval workflows, and safe workspace file patching.",
+  "description": "Android Automation (v1.5.0-ai-studio): Native Kotlin & Jetpack Compose edition featuring Command Center, MagicDNS & mTLS KeyChain certs, fleet Connection Doctor sweeps, inline offline Vault cache, encrypted backup key escrow kits, Gemini AI Ops governance & triage hub, and verifiable daily Merkle audit checkpoints.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

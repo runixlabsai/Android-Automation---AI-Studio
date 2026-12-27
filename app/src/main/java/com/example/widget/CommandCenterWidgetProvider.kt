@@ -37,9 +37,9 @@ class CommandCenterWidgetProvider : AppWidgetProvider() {
         fun resolveStatusColorHex(status: String): String {
             val s = status.lowercase()
             return when {
-                s.contains("unreachable") || s.contains("offline") || s.contains("fail") || s.contains("captive") -> "#FF5252"
-                s.contains("drift") || s.contains("degraded") || s.contains("backupdue") || s.contains("pending") && !s.contains("0 pending") -> "#FFB300"
-                s.contains("connected") || s.contains("ok") || s.contains("0 pending") -> "#00C853"
+                s.contains("unreachable") || s.contains("offline") || s.contains("fail") || s.contains("captive") || s.contains("certalert") || s.contains("no quorum") -> "#FF5252"
+                s.contains("drift") || s.contains("degraded") || s.contains("backupdue") || s.contains("certrotate") || s.contains("pending") && !s.contains("0 pending") -> "#FFB300"
+                s.contains("connected") || s.contains("ok") || s.contains("0 pending") || s.contains("quorum ok") -> "#00C853"
                 else -> "#E6EDF3"
             }
         }

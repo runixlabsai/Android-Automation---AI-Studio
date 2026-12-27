@@ -57,7 +57,14 @@ data class AiGovernanceUiState(
     val fleetQuorumReport: com.example.domain.FleetQuorumReport? = null,
     val vectorStats: com.example.data.EncryptedVectorIndexStats? = null,
     val vectorHits: List<com.example.data.VectorSearchHit> = emptyList(),
-    val merkleSummary: com.example.domain.MerkleAuditSummary? = null
+    val merkleSummary: com.example.domain.MerkleAuditSummary? = null,
+    val merkleCheckpointHistory: com.example.data.MerkleCheckpointHistoryStatus? = null,
+    val vectorAutoSyncEnabled: Boolean = false,
+    val vectorAutoSyncStatus: String = "",
+    val offlineVaultSnapshot: com.example.data.OfflineVaultSnapshot? = null,
+    val lastRecoveryKit: com.example.domain.RecoveryKitBundle? = null,
+    val escrowVerificationMessage: String = "",
+    val fleetDoctorSweep: com.example.domain.FleetDoctorSweepReport? = null
 )
 
 /**
@@ -69,13 +76,17 @@ class AiGovernanceViewModel(application: Application) : AndroidViewModel(applica
     private val telemetryStore = AiGovernanceTelemetryStore(application)
     private val vectorStore = com.example.data.EncryptedVectorIndexStore(application)
     private val signedAuditStore = com.example.data.SignedAuditLogStore(application)
+    private val checkpointStore = com.example.data.MerkleCheckpointStore(application)
+    private val offlineVaultStore = com.example.data.OfflineVaultCacheStore(application)
     private val geminiService = GeminiGovernanceService(telemetryStore)
     private val mcpClient = McpClient()
 
     private val _uiState = MutableStateFlow(
         AiGovernanceUiState(
             telemetry = telemetryStore.loadSnapshot(),
-            lastSafetyEval = telemetryStore.loadSnapshot().lastSafetyEval
+            lastSafetyEval = telemetryStore.loadSnapshot().lastSafetyEval,
+            vectorAutoSyncEnabled = com.example.domain.VectorIndexSyncWorker.isAutoSyncEnabled(application),
+            vectorAutoSyncStatus = com.example.domain.VectorIndexSyncWorker.lastSyncStatus(application)
         )
     )
     val uiState: StateFlow<AiGovernanceUiState> = _uiState.asStateFlow()
@@ -333,6 +344,18 @@ class AiGovernanceViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
+    fun runFleetConnectionDoctorSweep(profiles: List<com.example.model.ServerProfile>) {
+        launchTask("Sweeping DNS, TCP & TLS across fleet…") {
+            val sweep = com.example.domain.FleetConnectionDoctor.diagnoseAll(profiles, timeoutMs = 2_000)
+            _uiState.update {
+                it.copy(
+                    fleetDoctorSweep = sweep,
+                    statusMessage = "Fleet Doctor: ${sweep.healthyCount} healthy, ${sweep.warningCertCount} cert warning(s), ${sweep.failingCount} failing."
+                )
+            }
+        }
+    }
+
     fun rebuildEncryptedVectorIndex(
         notes: List<com.example.model.VaultNote>,
         nodes: List<com.example.model.GraphNode>,
@@ -360,7 +383,7 @@ class AiGovernanceViewModel(application: Application) : AndroidViewModel(applica
             _uiState.update {
                 it.copy(
                     vectorStats = stats,
-                    statusMessage = "Indexed ${stats.indexedCount} encrypted vector doc(s) (${stats.dimensions}D)."
+                    statusMessage = "Indexed ${stats.indexedCount} encrypted doc(s): ${stats.updatedCount} updated, ${stats.skippedUnchangedCount} skipped unchanged (${stats.dimensions}D)."
                 )
             }
         }
@@ -383,17 +406,116 @@ class AiGovernanceViewModel(application: Application) : AndroidViewModel(applica
 
     fun verifyMerkleAuditRoot() {
         viewModelScope.launch {
-            val summary = withContext(Dispatchers.IO) {
+            val (summary, history) = withContext(Dispatchers.IO) {
                 val records = signedAuditStore.loadAll()
                 val verification = signedAuditStore.verifyChain()
-                com.example.domain.MerkleAuditProofEngine.summarize(records, verification)
+                val sum = com.example.domain.MerkleAuditProofEngine.summarize(records, verification)
+                checkpointStore.recordCheckpoint(sum)
+                val hist = checkpointStore.verifyHistory()
+                sum to hist
             }
             _uiState.update {
                 it.copy(
                     merkleSummary = summary,
-                    statusMessage = "Merkle root ${summary.rootHash.take(12)}… (${summary.leafCount} leaves, proof ok: ${summary.proofVerified})."
+                    merkleCheckpointHistory = history,
+                    statusMessage = "Merkle root ${summary.rootHash.take(12)}… (${summary.leafCount} leaves, ${history.totalDays} day(s) checkpointed, proof ok: ${summary.proofVerified})."
                 )
             }
+        }
+    }
+
+    fun setVectorAutoSyncEnabled(enabled: Boolean) {
+        com.example.domain.VectorIndexSyncWorker.setScheduled(getApplication(), enabled)
+        val status = if (enabled) "Auto-sync scheduled (every 6h, battery- & thermal-aware)." else "Background vector auto-sync paused."
+        _uiState.update {
+            it.copy(
+                vectorAutoSyncEnabled = enabled,
+                vectorAutoSyncStatus = status,
+                statusMessage = status
+            )
+        }
+    }
+
+    fun runVectorAutoSyncNow() {
+        launchTask("Syncing encrypted vector index…") {
+            val outcome = withContext(Dispatchers.IO) {
+                com.example.domain.VectorIndexSyncWorker.runSync(getApplication())
+            }
+            val msg = if (outcome.deferredForHealth) {
+                "Vector sync deferred: ${outcome.deferralReason}"
+            } else {
+                val s = outcome.stats
+                "Synced ${s?.indexedCount ?: 0} doc(s): ${s?.updatedCount ?: 0} updated, ${s?.skippedUnchangedCount ?: 0} skipped."
+            }
+            _uiState.update {
+                it.copy(
+                    vectorStats = outcome.stats ?: it.vectorStats,
+                    vectorAutoSyncStatus = msg,
+                    statusMessage = msg
+                )
+            }
+        }
+    }
+
+    fun refreshOfflineVaultSnapshot() {
+        viewModelScope.launch {
+            val snap = withContext(Dispatchers.IO) { offlineVaultStore.loadSnapshot() }
+            _uiState.update { it.copy(offlineVaultSnapshot = snap) }
+        }
+    }
+
+    fun generateBackupRecoveryKit(escrowPassphrase: String, secretOverride: String = "", verificationAnchor: String = "") {
+        launchTask("Encrypting multi-device recovery kit…") {
+            val secret = secretOverride.trim().ifEmpty { com.example.domain.BackupKeyEscrowManager.generateBackupMasterSecret() }
+            val kit = withContext(Dispatchers.IO) {
+                com.example.domain.BackupKeyEscrowManager.createRecoveryKit(
+                    secretToEscrow = secret,
+                    escrowPassphrase = escrowPassphrase,
+                    verificationAnchor = verificationAnchor
+                ).getOrThrow()
+            }
+            _uiState.update {
+                it.copy(
+                    lastRecoveryKit = kit,
+                    escrowVerificationMessage = "Recovery kit created · Checksum ${kit.checksumCode}",
+                    statusMessage = "Encrypted recovery kit ready (${kit.checksumCode}). Store passphrase separately."
+                )
+            }
+        }
+    }
+
+    fun verifyRecoveryKitPassphrase(envelopeJson: String, escrowPassphrase: String) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                com.example.domain.BackupKeyEscrowManager.verifyAndRecoverKit(envelopeJson, escrowPassphrase)
+            }
+            res.onSuccess { recovered ->
+                _uiState.update {
+                    it.copy(
+                        escrowVerificationMessage = "✓ Verified kit checksum ${recovered.checksumCode} — secret recovered safely.",
+                        errorMessage = null
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        escrowVerificationMessage = "✗ ${err.message ?: "Verification failed."}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun shareRecoveryKit() {
+        val kit = _uiState.value.lastRecoveryKit ?: return
+        com.example.domain.IncidentBundleHelper.shareTextFile(
+            context = getApplication(),
+            fileName = "backup-recovery-kit-${kit.checksumCode}.json",
+            content = kit.envelopeJson
+        ).onSuccess {
+            _uiState.update { it.copy(statusMessage = "Opened share sheet for encrypted recovery kit.") }
+        }.onFailure { err ->
+            _uiState.update { it.copy(errorMessage = "Could not share recovery kit: ${err.message}") }
         }
     }
 

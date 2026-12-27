@@ -17,9 +17,9 @@ object CommandCenterCardsBuilder {
                 CommandCardItem(
                     id = "status_edition",
                     title = "AI Studio edition",
-                    status = "v1.3.0-ai-studio",
+                    status = "v1.5.0-ai-studio",
                     subtitle = "runixlabsai/android-automation",
-                    detail = "Android Automation - AI Studio v1.3.0-ai-studio.\nNative Kotlin & Jetpack Compose rewrite preserving the Command Center, project-status loader, Tailscale security gate, terminal approval workflow, and safe exact-match file patching."
+                    detail = "Android Automation - AI Studio v1.5.0-ai-studio.\nNative Kotlin & Jetpack Compose Command Center featuring MagicDNS & mTLS KeyChain certs, fleet Connection Doctor sweeps, inline offline Vault cache, encrypted backup key escrow kits, background vector auto-sync, chaos simulator, and verifiable daily Merkle audit checkpoints."
                 ),
                 CommandCardItem(
                     id = "status_tailscale",

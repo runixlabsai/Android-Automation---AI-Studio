@@ -20,7 +20,9 @@ data class EncryptedVectorIndexStats(
     val indexedCount: Int,
     val dimensions: Int,
     val encryptedAtRest: Boolean,
-    val lastIndexedAtMs: Long
+    val lastIndexedAtMs: Long,
+    val updatedCount: Int = 0,
+    val skippedUnchangedCount: Int = 0
 )
 
 /**
@@ -39,23 +41,34 @@ class EncryptedVectorIndexStore(context: Context) {
         val sourceType: String,
         val title: String,
         val preview: String,
+        val contentHash: String,
         val vector: FloatArray
     )
 
     fun upsertDocuments(items: List<Triple<String, String, Pair<String, String>>>): EncryptedVectorIndexStats {
         // Triple(id, sourceType, Pair(title, body))
         val existing = loadDecryptedLocked().associateBy { it.id }.toMutableMap()
+        var updatedCount = 0
+        var skippedCount = 0
         items.forEach { (id, sourceType, titleAndBody) ->
             val sanitizedBody = PiiMasker.mask(titleAndBody.second).maskedText.take(600)
             val title = PiiMasker.mask(titleAndBody.first).maskedText.take(100)
-            val vec = embed("$title $sanitizedBody")
-            existing[id] = StoredVectorDoc(
-                id = id.take(80),
-                sourceType = sourceType.take(24),
-                title = title,
-                preview = sanitizedBody.take(180).replace("\n", " "),
-                vector = vec
-            )
+            val contentHash = com.example.domain.CryptoSecurityHelper.sha256Hex("$sourceType|$title|$sanitizedBody").take(16)
+            val prev = existing[id]
+            if (prev != null && prev.contentHash == contentHash && prev.vector.size == DIMENSIONS) {
+                skippedCount++
+            } else {
+                val vec = embed("$title $sanitizedBody")
+                existing[id] = StoredVectorDoc(
+                    id = id.take(80),
+                    sourceType = sourceType.take(24),
+                    title = title,
+                    preview = sanitizedBody.take(180).replace("\n", " "),
+                    contentHash = contentHash,
+                    vector = vec
+                )
+                updatedCount++
+            }
         }
         val bounded = existing.values.toList().takeLast(MAX_DOCS)
         val encrypted = saveEncryptedLocked(bounded)
@@ -65,7 +78,9 @@ class EncryptedVectorIndexStore(context: Context) {
             indexedCount = bounded.size,
             dimensions = DIMENSIONS,
             encryptedAtRest = encrypted,
-            lastIndexedAtMs = now
+            lastIndexedAtMs = now,
+            updatedCount = updatedCount,
+            skippedUnchangedCount = skippedCount
         )
     }
 
@@ -110,6 +125,7 @@ class EncryptedVectorIndexStore(context: Context) {
                 put("sourceType", d.sourceType)
                 put("title", d.title)
                 put("preview", d.preview)
+                put("ch", d.contentHash)
                 put("v", JSONArray().apply { d.vector.forEach { put(it.toDouble()) } })
             })
         }
@@ -138,6 +154,7 @@ class EncryptedVectorIndexStore(context: Context) {
                             sourceType = o.optString("sourceType"),
                             title = o.optString("title"),
                             preview = o.optString("preview"),
+                            contentHash = o.optString("ch", ""),
                             vector = vec
                         )
                     )

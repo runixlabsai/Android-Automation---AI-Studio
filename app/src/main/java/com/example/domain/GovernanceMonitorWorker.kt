@@ -66,11 +66,60 @@ class GovernanceMonitorWorker(
             }
         }
 
+        // Persist daily signed Merkle audit checkpoint (lightweight SHA-256)
+        runCatching {
+            val auditStore = com.example.data.SignedAuditLogStore(applicationContext)
+            val records = auditStore.loadAll()
+            val verification = auditStore.verifyChain()
+            val merkleSummary = MerkleAuditProofEngine.summarize(records, verification)
+            com.example.data.MerkleCheckpointStore(applicationContext).recordCheckpoint(merkleSummary)
+        }
+
+        // Fleet TLS cert expiry & pin drift sweep (skipped when thermal/battery throttled)
+        var certAlertMessage: String? = null
+        var certWidgetSuffix = ""
+        if (!health.shouldThrottleHeavyTasks) {
+            val tlsProfiles = store.loadProfiles().filter {
+                it.useTls || it.spkiPinsCsv.isNotBlank() || it.customCaPem.isNotBlank() || TailscaleSecurity.isTailscaleMagicDns(it.host)
+            }
+            val activeAsProfile = if (tlsProfiles.isEmpty() && cfg.effectiveUseTls) {
+                listOf(
+                    com.example.model.ServerProfile(
+                        id = "active",
+                        label = hostLabel,
+                        host = cfg.host,
+                        port = cfg.port,
+                        useTls = cfg.useTls,
+                        customCaPem = cfg.customCaPem,
+                        spkiPinsCsv = cfg.spkiPinsCsv,
+                        clientCertAlias = cfg.clientCertAlias
+                    )
+                )
+            } else tlsProfiles
+
+            if (activeAsProfile.isNotEmpty()) {
+                val sweep = runCatching { FleetConnectionDoctor.diagnoseAll(activeAsProfile, timeoutMs = 1_500) }.getOrNull()
+                if (sweep != null) {
+                    certWidgetSuffix = sweep.widgetCertSuffix
+                    val urgent = sweep.results.firstOrNull {
+                        it.report.tlsCertInfo?.expired == true || it.report.tlsCertInfo?.pinMatchesConfigured == false
+                    }
+                    val rotating = sweep.results.firstOrNull { it.report.tlsCertInfo?.needsRotation == true }
+                    certAlertMessage = when {
+                        urgent != null -> "${urgent.label}: ${urgent.report.headline}"
+                        rotating != null -> "${rotating.label}: TLS cert rotates in ${rotating.report.tlsCertInfo?.daysRemaining}d"
+                        else -> null
+                    }
+                }
+            }
+        }
+
         // Save lightweight widget summary
         val prefs = applicationContext.getSharedPreferences(WIDGET_PREFS, Context.MODE_PRIVATE)
         val statusSuffix = buildList {
             if (driftCount > 0) add("Drift:$driftCount")
             if (staleBackup) add("BackupDue")
+            if (certWidgetSuffix.isNotBlank()) add(certWidgetSuffix)
             if (health.shouldThrottleHeavyTasks) add("Throttled")
         }.joinToString(" · ")
         val baseSummary = if (pendingCount != null) "$hostLabel · $pendingCount pending" else "$hostLabel · Unreachable"
@@ -82,6 +131,11 @@ class GovernanceMonitorWorker(
             postAlert(
                 title = "Approval Required ($pendingCount)",
                 body = "$hostLabel has $pendingCount terminal request(s) waiting for local review."
+            )
+        } else if (certAlertMessage != null) {
+            postAlert(
+                title = "TLS Certificate Attention",
+                body = certAlertMessage
             )
         } else if (driftCount > 0) {
             postAlert(

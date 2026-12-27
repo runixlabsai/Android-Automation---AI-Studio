@@ -186,6 +186,7 @@ data class CommandCenterUiState(
     val triggerActivityLog: List<String> = emptyList(),
     val pendingAutoPlaybookId: String? = null,
     val pendingAutoSwarmGoal: String? = null,
+    val pendingAutoVaultSubTab: com.example.model.VaultSubTab? = null,
     // Preflight Self-Check panel state
     val showPreflightDialog: Boolean = false,
     val isRunningPreflight: Boolean = false,
@@ -2237,7 +2238,15 @@ class CommandCenterViewModel(application: Application) : AndroidViewModel(applic
 
     fun handleShortcutDirective(directive: ShortcutLaunchDirective) {
         directive.tabWire?.let { wire ->
-            runCatching { CommandTab.valueOf(wire) }.getOrNull()?.let { selectTab(it) }
+            if (wire.startsWith("VAULT_")) {
+                selectTab(CommandTab.VAULT)
+                val subName = wire.removePrefix("VAULT_")
+                runCatching { com.example.model.VaultSubTab.valueOf(subName) }.getOrNull()?.let { sub ->
+                    _uiState.update { it.copy(pendingAutoVaultSubTab = sub) }
+                }
+            } else {
+                runCatching { CommandTab.valueOf(wire) }.getOrNull()?.let { selectTab(it) }
+            }
         }
         directive.playbookId?.let { pbId ->
             _uiState.update { it.copy(pendingAutoPlaybookId = pbId) }
@@ -2455,6 +2464,31 @@ class CommandCenterViewModel(application: Application) : AndroidViewModel(applic
 
     fun clearPendingAutoSwarm() {
         _uiState.update { it.copy(pendingAutoSwarmGoal = null) }
+    }
+
+    fun clearPendingAutoVaultSubTab() {
+        _uiState.update { it.copy(pendingAutoVaultSubTab = null) }
+    }
+
+    fun recordSignedAuditEvent(event: String, summary: String) {
+        val signature = CryptoSecurityHelper.signApprovalPayload("$event|$summary|${System.currentTimeMillis()}")
+        val entry = AuditEntry(formatNow(), event, "${summary.take(110)} [${signature.keyFingerprint}]")
+        viewModelScope.launch(Dispatchers.IO) {
+            signedAuditStore.append(entry)
+            val verification = signedAuditStore.verifyChain()
+            _uiState.update { current ->
+                current.copy(
+                    auditChainStatus = AuditChainStatus(
+                        entryCount = verification.recordCount,
+                        headHashShort = verification.headHashShort,
+                        verified = verification.verified
+                    )
+                )
+            }
+        }
+        _uiState.update { current ->
+            current.copy(auditEntries = (listOf(entry) + current.auditEntries).take(50))
+        }
     }
 
     private fun recomputePredictive(state: CommandCenterUiState): List<PredictiveRecommendation> {

@@ -13,8 +13,8 @@ android {
         applicationId = "com.aistudio.commandcenter.rnxlab"
         minSdk = 24
         targetSdk = 36
-        versionCode = 3
-        versionName = "1.4.0-ai-studio"
+        versionCode = 4
+        versionName = "1.5.0-ai-studio"
     }
 
     signingConfigs {

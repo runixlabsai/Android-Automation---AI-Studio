@@ -749,9 +749,13 @@ fun KnowledgeGraphSection(
     }
 
     if (fullScreen && nodes.isNotEmpty()) {
+        val fsTapRadiusPx = with(LocalDensity.current) { 30.dp.toPx() }
+        var fsZoom by remember(fullScreen) { mutableFloatStateOf(1f) }
+        var fsPan by remember(fullScreen) { mutableStateOf(Offset.Zero) }
         Dialog(onDismissRequest = { fullScreen = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
             Column(
                 modifier = Modifier
+                    .fillMaxWidth()
                     .background(c.bg)
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -761,34 +765,134 @@ fun KnowledgeGraphSection(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Knowledge Graph · ${layoutMode.label}", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold), color = c.textPrimary)
-                    TextButton(onClick = { fullScreen = false }) { Text("Close", color = c.accent) }
+                    Text(
+                        "Knowledge Graph · ${layoutMode.label} (${displayed.size}/${nodes.size})",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        color = c.textPrimary
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(
+                            onClick = { fsZoom = 1f; fsPan = Offset.Zero },
+                            modifier = Modifier.testTag("graph_fullscreen_reset_button")
+                        ) {
+                            Icon(Icons.Outlined.Refresh, contentDescription = "Reset full-screen graph view", tint = c.accent)
+                        }
+                        TextButton(
+                            onClick = { fullScreen = false },
+                            modifier = Modifier.testTag("graph_fullscreen_close_button")
+                        ) { Text("Close", color = c.accent) }
+                    }
                 }
-                Canvas(
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    GraphLayoutMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = layoutMode == mode,
+                            onClick = { layoutMode = mode },
+                            label = { Text(mode.label) }
+                        )
+                    }
+                }
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(440.dp)
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    (listOf("ALL") + GRAPH_ENTITY_TYPES).forEach { type ->
+                        FilterChip(
+                            selected = typeFilter == type,
+                            onClick = { onTypeFilterChange(type) },
+                            label = { Text(if (type == "ALL") "All" else type) }
+                        )
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(420.dp)
                         .clip(RoundedCornerShape(12.dp))
                         .background(c.surface)
                         .border(1.dp, c.border, RoundedCornerShape(12.dp))
                         .onSizeChanged { fullScreenSize = it }
+                        .testTag("graph_fullscreen_canvas")
+                        .pointerInput(fullScreenPositions, fsZoom, fsPan, fullScreenSize, fsTapRadiusPx) {
+                            detectTapGestures { tapOffset ->
+                                val center = Offset(fullScreenSize.width / 2f, fullScreenSize.height / 2f)
+                                val hit = fullScreenPositions.entries.minByOrNull { (_, basePt) ->
+                                    val pt = center + (basePt - center) * fsZoom + fsPan
+                                    hypot(pt.x - tapOffset.x, pt.y - tapOffset.y)
+                                }
+                                if (hit != null) {
+                                    val pt = center + (hit.value - center) * fsZoom + fsPan
+                                    if (hypot(pt.x - tapOffset.x, pt.y - tapOffset.y) <= fsTapRadiusPx) {
+                                        onSelectNode(if (hit.key == selectedNodeId) null else hit.key)
+                                    }
+                                }
+                            }
+                        }
+                        .pointerInput(Unit) {
+                            detectTransformGestures { _, panChange, zoomChange, _ ->
+                                fsZoom = (fsZoom * zoomChange).coerceIn(0.5f, 3.0f)
+                                fsPan += panChange
+                            }
+                        }
                 ) {
-                    edges.forEach { edge ->
-                        val from = fullScreenPositions[edge.fromNodeId]
-                        val to = fullScreenPositions[edge.toNodeId]
-                        if (from != null && to != null) {
-                            drawLine(color = c.border, start = from, end = to, strokeWidth = 2f)
+                    Canvas(modifier = Modifier.fillMaxWidth().height(420.dp)) {
+                        val center = Offset(size.width / 2f, size.height / 2f)
+                        edges.forEach { edge ->
+                            val baseFrom = fullScreenPositions[edge.fromNodeId]
+                            val baseTo = fullScreenPositions[edge.toNodeId]
+                            if (baseFrom != null && baseTo != null) {
+                                val from = center + (baseFrom - center) * fsZoom + fsPan
+                                val to = center + (baseTo - center) * fsZoom + fsPan
+                                val highlight = edge.fromNodeId == selectedNodeId || edge.toNodeId == selectedNodeId
+                                drawLine(
+                                    color = if (highlight) c.accent else c.border.copy(alpha = 0.85f),
+                                    start = from,
+                                    end = to,
+                                    strokeWidth = if (highlight) 3.5f else 2f,
+                                    cap = StrokeCap.Round
+                                )
+                            }
+                        }
+                        displayed.forEach { node ->
+                            val basePt = fullScreenPositions[node.id] ?: return@forEach
+                            val pt = center + (basePt - center) * fsZoom + fsPan
+                            val isSel = node.id == selectedNodeId
+                            val ringColor = typeColor(node.entityType)
+                            val r = if (isSel) 24f else 18f
+                            drawCircle(color = if (isSel) ringColor else c.surfaceElevated, radius = r, center = pt)
+                            drawCircle(color = if (isSel) c.textPrimary else ringColor, radius = r, center = pt, style = Stroke(width = if (isSel) 4f else 3f))
+                            val measured = fullScreenLabels[node.id] ?: return@forEach
+                            drawText(
+                                textLayoutResult = measured,
+                                topLeft = Offset(
+                                    x = (pt.x - measured.size.width / 2f).coerceIn(4f, (size.width - measured.size.width - 4f).coerceAtLeast(4f)),
+                                    y = (pt.y + r + 4f).coerceIn(4f, (size.height - measured.size.height - 2f).coerceAtLeast(4f))
+                                )
+                            )
                         }
                     }
-                    displayed.forEach { node ->
-                        val pt = fullScreenPositions[node.id] ?: return@forEach
-                        val ringColor = typeColor(node.entityType)
-                        drawCircle(color = c.surfaceElevated, radius = 18f, center = pt)
-                        drawCircle(color = ringColor, radius = 18f, center = pt, style = Stroke(width = 3f))
-                        val measured = fullScreenLabels[node.id] ?: return@forEach
-                        drawText(measured, topLeft = Offset(pt.x - measured.size.width / 2f, pt.y + 22f))
-                    }
                 }
+                selectedNode?.let { node ->
+                    val connectedCount = edges.count { it.fromNodeId == node.id || it.toNodeId == node.id }
+                    CommandCardSurface(accentColor = typeColor(node.entityType)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                "${node.label} · ${node.entityType} ($connectedCount link(s))",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                color = c.textPrimary
+                            )
+                            if (node.description.isNotBlank()) {
+                                Text(node.description, style = MaterialTheme.typography.labelSmall, color = c.textSecondary)
+                            }
+                        }
+                    }
+                } ?: Text(
+                    "Pinch to zoom · Drag to pan · Tap any node to inspect links",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = c.textMuted
+                )
             }
         }
     }

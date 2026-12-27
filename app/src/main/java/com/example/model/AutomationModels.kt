@@ -9,7 +9,8 @@ data class ServerProfile(
     val approvalToken: String = "",
     val useTls: Boolean = false,
     val customCaPem: String = "",
-    val spkiPinsCsv: String = ""
+    val spkiPinsCsv: String = "",
+    val clientCertAlias: String = ""
 ) {
     fun toServerConfig(): ServerConfig = ServerConfig(
         host = host,
@@ -18,7 +19,8 @@ data class ServerProfile(
         approvalToken = approvalToken,
         useTls = useTls,
         customCaPem = customCaPem,
-        spkiPinsCsv = spkiPinsCsv
+        spkiPinsCsv = spkiPinsCsv,
+        clientCertAlias = clientCertAlias
     )
 }
 
