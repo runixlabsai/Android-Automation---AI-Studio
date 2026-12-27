@@ -1,6 +1,9 @@
 # Release Signing & Google Play App Signing Guide
 
-This guide prepares **Android Automation** (`com.aistudio.commandcenter.rnxlab`, `v1.4.0-ai-studio`) for production distribution via **Google Play App Signing** and **Play Internal Testing**.
+This guide prepares **Android Automation** (`com.aistudio.commandcenter.rnxlab`, `v1.5.0-ai-studio`, `versionCode = 4`) for production distribution via **Google Play App Signing** and **Play Internal Testing**.
+
+> **Why AI Studio Publishing Shows `403 Forbidden: APK has been signed in debug mode`:**  
+> In AI Studio preview builds, `app/build.gradle.kts` signs APKs/bundles with `debugConfig` (`debug.keystore`). Google Play rejects debug-signed uploads. Use `./scripts/setup_play_signing_secrets.sh` and `.github/workflows/android-ci.yml` (which injects your real upload keystore via `-Pandroid.injected.signing.*` and verifies the AAB is **not** signed with `CN=Android Debug`) to upload a production-signed AAB to Play Console.
 
 > **Security Rule:** Never commit `.jks` / `.keystore` files, `keystore.properties`, or Play service-account JSON keys to Git. Store all signing secrets in your CI/CD secret vault (GitHub Actions Secrets) or password manager.
 
@@ -60,14 +63,16 @@ Use `keystore.properties.example` as a template for local/CI release builds with
 
 ## 5. Pre-Submission Compliance Checklist
 
-- [ ] `versionCode` incremented above the previous Play Store upload
-- [ ] `versionName` matches the release tag (`v1.4.0-ai-studio`)
+- [ ] `versionCode` incremented above the previous Play Store upload (currently `4`)
+- [ ] `versionName` matches the release tag (`v1.5.0-ai-studio`)
+- [ ] `./scripts/verify_play_readiness.sh` passes all checks
 - [ ] `./gradlew :app:testDebugUnitTest --console=plain` passes 100%
 - [ ] `./gradlew :app:assembleRelease --console=plain` passes R8 & `lintVitalRelease`
-- [ ] Data Safety form accurately declares:
+- [ ] Data Safety form submitted using `/docs/DATA_SAFETY_FORM.md`:
   - Google Sign-In account identity (optional; local offline mode works without sign-in)
   - Encrypted local-only vector index, Vault cache, and audit logs (stay on device)
   - Network traffic restricted to user-configured Tailscale/MagicDNS/loopback hosts
+- [ ] Hosted HTTPS Privacy Policy URL published from `/public/privacy-policy.html`
 - [ ] No broad storage permissions (`READ_MEDIA_IMAGES` / `READ_EXTERNAL_STORAGE`) declared
 - [ ] No third-party ad SDKs or dynamic code loading
 - [ ] Custom adaptive launcher icon verified on light/dark home screens

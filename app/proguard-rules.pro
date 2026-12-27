@@ -31,6 +31,9 @@
 -keep class com.example.domain.GovernanceMonitorWorker {
     public <init>(android.content.Context, androidx.work.WorkerParameters);
 }
+-keep class com.example.domain.VectorIndexSyncWorker {
+    public <init>(android.content.Context, androidx.work.WorkerParameters);
+}
 -dontwarn androidx.work.**
 
 # Strip verbose debug logs in minified release builds

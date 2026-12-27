@@ -1,27 +1,31 @@
-# Android Automation - AI Studio
+# Android Automation (`v1.5.0-ai-studio`)
 
-**Version:** `1.3.0-ai-studio` (base import: `runixlabsai/android-automation` `1.2.0`)
+Native **Kotlin & Jetpack Compose** Command Center & OmniChat AI Ops Hub (`com.aistudio.commandcenter.rnxlab`, `versionCode = 4`), designed to pair securely with your private Tailscale / MagicDNS / loopback Server Commander backend and optional Firebase cloud sync.
 
-Native **Kotlin & Jetpack Compose** Android edition of **Android Automation**, built to pair with the Tailscale-bound Server Commander backend while preserving the original Command Center workflow, project-status snapshot viewer, terminal approval gate, and safe workspace file editing rules.
+## Key Capabilities
 
-## What Was Ported
+- **Command Center:** `Status`, `Actions`, `Jobs`, `Files`, `OmniChat`, and `Vault` with adaptive `NavigationBar` (phone) / `NavigationRail` (tablet), predictive back (`enableOnBackInvokedCallback="true"`), search filters, expandable detail cards, and Home Screen status widget + Quick Settings tile.
+- **Zero-Trust Transport:** Enforces Tailscale IPv4 (`100.64.0.0/10`), MagicDNS (`*.ts.net` over HTTPS), or loopback (`127.0.0.1` / `localhost`) hosts; supports SPKI SHA-256 pinning, custom CA PEM, and Android KeyChain mTLS client certificates.
+- **Connection Doctor & Fleet Sweeps:** Step-by-step `POLICY → DNS → TCP → TLS` diagnostics, X.509 expiry warnings, one-tap SPKI pin extraction, and parallel fleet-wide health sweeps.
+- **AI Ops, Vault & Audit Integrity:** Optional Google Sign-In via Credential Manager (`Continue Offline (Local Tools Only)` works without login), Gemini AI Ops triage, encrypted offline read-only Vault cache, encrypted incremental vector RAG index, PBKDF2-AES-256-GCM backup recovery kits, and ECDSA-signed daily Merkle audit checkpoints.
+- **Security & Privacy:** `allowBackup="false"`, `usesCleartextTraffic="false"`, zero third-party ad SDKs, zero broad storage or location permissions, `BLUETOOTH_SCAN` marked `neverForLocation`, and WorkManager R8 keep rules for `BackupAutomationWorker`, `GovernanceMonitorWorker`, and `VectorIndexSyncWorker`.
 
-- **Command Center (4 Tabs):** `Status`, `Actions`, `Jobs`, and `Files` with adaptive `NavigationBar` (phone) / `NavigationRail` (tablet), per-tab search filter, expandable detail cards, session activity log (latest 20 events), and bottom `Details` inspector.
-- **Project Status Snapshot Loader:** Pick any local `project-status.json` via Android's Storage Access Framework (`OpenDocument`, 2 MB limit, `components` validation) or load the bundled `v1.3.0-ai-studio` snapshot.
-- **Tailscale Security & Connection Settings:** Real Android `NetworkInterface` Tailscale IPv4 (`100.64.0.0/10`) detection, host/port validation, separated API Bearer Token and Local Approval Token (`X-SC-Approval-Token`), and HTTP client for Server Commander endpoints (`/api/capabilities`, `/api/logs`, `/api/runTerminalScript`, `/api/terminal/*`, `/api/read-or-edit-file`).
-- **Allowlisted Diagnostics (`Actions` tab):** Supports `pwd`, `ls` (with relative path check), `git-status`, `git-diff`, `git-log`, `git-branch`, `node-version`, and `npm-version`.
-- **Hybrid Terminal Request & Approval Gate (`Jobs` tab):** Exact `SAFE` command classification, heuristic `HIGH RISK` detection, exact-phrase confirmation (`APPROVE` vs `APPROVE HIGH RISK`), reject, and `REVOKE ALL` confirmation, plus audit/server log viewing.
-- **Safe Workspace Reader & Patcher (`Files` tab):** Relative-path policy blocking absolute paths, `..`, `.git`, `node_modules`, `state`, and secret-like names; atomic exact unique-match replacement engine with line-numbered conflict previews.
+## Publishing & Release Readiness
 
-## Edition & Preview Behavior
+- **Pre-publish audit:** `./scripts/verify_play_readiness.sh`
+- **Local upload keystore & GitHub Secrets helper:** `./scripts/setup_play_signing_secrets.sh`
+- **CI & Play Internal Testing pipeline:** `.github/workflows/android-ci.yml` (includes debug-signature rejection gate before Play upload)
+- **Guides & Play Console declarations:**
+  - `docs/RELEASE_AND_PLAY_SIGNING.md`
+  - `docs/PLAY_STORE_LISTING_AND_QA.md`
+  - `docs/DATA_SAFETY_FORM.md`
+  - `docs/PRIVACY_POLICY.md` & hostable `public/privacy-policy.html`
+  - `docs/store-assets/play-store-icon-512.png` (`512×512`) & `docs/store-assets/feature-graphic-1024x500.png` (`1024×500`)
 
-- Runs in **Preview · simulated data only** mode until connected to a live Tailscale Server Commander server in **Server connection** settings.
-- In Preview mode, no remote commands or file writes occur; policy checks, approval phrase prompts, and exact-match patch previews run locally.
-- The Node.js / Termux HTTP server, MCP stdio/HTTP server, and Termux shell scripts remain in the original upstream repository (`https://github.com/runixlabsai/android-automation`).
+## Verification Commands
 
-## Notes & Limitations
-
-- Only `INTERNET` and `ACCESS_NETWORK_STATE` permissions are requested. Local file selection uses the zero-permission Android document picker.
-- `allowBackup="false"` is enabled so saved connection tokens are excluded from automatic device backups.
-- Server HTTP connections are restricted in-app to Tailscale IPv4 (`100.64.0.0/10`) or loopback (`127.0.0.1` / `localhost`), matching the upstream security model.
-- JavaScript AST syntax checking (`espree`) runs server-side when patching `.js`/`.mjs`/`.cjs` files through the live server; offline patch previews validate exact unique matching only.
+```bash
+./scripts/verify_play_readiness.sh
+./gradlew :app:testDebugUnitTest --console=plain
+./gradlew :app:assembleRelease --console=plain
+```

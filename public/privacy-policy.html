@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Privacy Policy — Android Automation</title>
+  <style>
+    :root {
+      color-scheme: dark light;
+      --bg: #05070b;
+      --surface: #111924;
+      --border: #243244;
+      --text: #eef3f9;
+      --muted: #9eb0c7;
+      --accent: #4da3ff;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f6f8fb;
+        --surface: #ffffff;
+        --border: #d8e1ec;
+        --text: #0f172a;
+        --muted: #475569;
+        --accent: #1d4ed8;
+      }
+    }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.65;
+    }
+    main {
+      max-width: 820px;
+      margin: 0 auto;
+      padding: 40px 20px 72px;
+    }
+    header {
+      padding: 28px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      margin-bottom: 28px;
+    }
+    h1 { margin: 0 0 8px; font-size: 1.85rem; }
+    h2 {
+      margin-top: 32px;
+      font-size: 1.2rem;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 6px;
+    }
+    h3 { margin-top: 20px; font-size: 1rem; color: var(--accent); }
+    p.meta { margin: 0; color: var(--muted); font-size: 0.92rem; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 14px 0;
+      font-size: 0.92rem;
+    }
+    th, td {
+      text-align: left;
+      padding: 10px 12px;
+      border: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th { background: var(--surface); }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.88em;
+      padding: 2px 5px;
+      border-radius: 4px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+    }
+    a { color: var(--accent); }
+    footer {
+      margin-top: 40px;
+      padding-top: 16px;
+      border-top: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 0.88rem;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Privacy Policy — Android Automation</h1>
+      <p class="meta">
+        Effective date: December 27, 2026 &middot;
+        Package: <code>com.aistudio.commandcenter.rnxlab</code> &middot;
+        Version: <code>1.5.0-ai-studio</code> &middot;
+        Contact: <a href="mailto:dragynovaeigis@gmail.com">dragynovaeigis@gmail.com</a>
+      </p>
+    </header>
+
+    <h2>1. Overview</h2>
+    <p>
+      <strong>Android Automation</strong> is a Command Center and AI Ops companion that connects to
+      user-configured Tailscale (<code>100.64.0.0/10</code>), MagicDNS (<code>*.ts.net</code> over HTTPS),
+      or loopback (<code>127.0.0.1</code> / <code>localhost</code>) hosts. We do not sell personal data,
+      show ads, or include third-party advertising or cross-app tracking SDKs.
+    </p>
+
+    <h2>2. Information We Process &amp; Storage</h2>
+    <h3>Optional Google Sign-In &amp; Cloud Sync (Firebase)</h3>
+    <ul>
+      <li>Google Sign-In via Android Credential Manager is optional; you may choose <strong>Continue Offline (Local Tools Only)</strong>.</li>
+      <li>When signed in, your account identifier (<code>uid</code>), display name, and email address are handled by Firebase Authentication solely for session authentication.</li>
+      <li>Cloud-synced records you create (OmniChat messages, Notes Vault entries, Agent definitions, Knowledge Graph nodes/edges, and extractions) are stored in Firebase Firestore under your private <code>/users/{userId}</code> path protected by per-user access control rules.</li>
+      <li>Firebase App Check (reCAPTCHA Enterprise in release builds) verifies app integrity against abuse.</li>
+    </ul>
+
+    <h3>Optional AI Features</h3>
+    <p>
+      When you actively submit a prompt or triage request, only the context you choose to send is transmitted
+      over HTTPS to Firebase AI Logic (Google Gemini API) or an optional custom AI endpoint you configured.
+      Optional user-supplied provider API keys remain encrypted locally via Android Keystore.
+    </p>
+
+    <h3>Self-Hosted Endpoints &amp; Device-Local Encrypted Storage</h3>
+    <p>
+      Tailscale/MagicDNS/mTLS settings, bearer/approval tokens, offline Vault snapshots, encrypted vector
+      indices, backup recovery kit settings, and signed daily Merkle audit checkpoints stay on your device
+      in Android Keystore-encrypted storage. Automatic cloud backups and device-to-device transfer are
+      explicitly disabled (<code>allowBackup="false"</code>). We never receive traffic sent to your private
+      Tailscale/MagicDNS servers.
+    </p>
+
+    <h2>3. Permissions Used</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Permission</th>
+          <th>Purpose</th>
+          <th>Prompt Behavior</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>INTERNET</code>, <code>ACCESS_NETWORK_STATE</code></td>
+          <td>Connect to user-configured hosts and optional Firebase services</td>
+          <td>Normal install-time</td>
+        </tr>
+        <tr>
+          <td><code>USE_BIOMETRIC</code></td>
+          <td>Optional biometric unlock for approvals and protected tokens</td>
+          <td>Install-time (hardware-gated)</td>
+        </tr>
+        <tr>
+          <td><code>NFC</code></td>
+          <td>Optional <code>androidautomation://</code> / <code>server-commander://</code> NDEF tag triggers</td>
+          <td>Install-time (hardware-optional)</td>
+        </tr>
+        <tr>
+          <td><code>BLUETOOTH_CONNECT</code>, <code>BLUETOOTH_SCAN</code> (<code>neverForLocation</code>)</td>
+          <td>Optional Bluetooth device audit and automation triggers (no location derivation)</td>
+          <td>Runtime prompt when used</td>
+        </tr>
+        <tr>
+          <td><code>POST_NOTIFICATIONS</code></td>
+          <td>Optional pending approval, certificate expiry, and pin-mismatch alerts</td>
+          <td>Runtime prompt when enabled</td>
+        </tr>
+        <tr>
+          <td><code>RECORD_AUDIO</code></td>
+          <td>Optional voice input using Android speech recognition</td>
+          <td>Runtime prompt on mic tap</td>
+        </tr>
+      </tbody>
+    </table>
+    <p>
+      No broad storage permissions (<code>READ_EXTERNAL_STORAGE</code>, <code>READ_MEDIA_IMAGES</code>,
+      <code>READ_MEDIA_VIDEO</code>) and no location permissions are requested. File selection uses the
+      zero-permission Android Storage Access Framework.
+    </p>
+
+    <h2>4. Data Sharing &amp; Deletion</h2>
+    <p>
+      We do not sell or share personal data with advertisers or data brokers. Data is processed only by
+      Google Firebase (when using optional sign-in or AI features) and endpoints you explicitly configure.
+      Local data is removed when you uninstall the app or clear app storage. To delete cloud-synced data
+      under <code>/users/{userId}</code>, delete entries in-app or email
+      <a href="mailto:dragynovaeigis@gmail.com">dragynovaeigis@gmail.com</a> from your signed-in account
+      email. Verified deletion requests are completed within 30 days.
+    </p>
+
+    <h2>5. Children's Privacy</h2>
+    <p>
+      Android Automation is intended for adult technical operators (18+) and is not directed to children under 13.
+    </p>
+
+    <footer>
+      Android Automation &middot; Developer Contact:
+      <a href="mailto:dragynovaeigis@gmail.com">dragynovaeigis@gmail.com</a>
+    </footer>
+  </main>
+</body>
+</html>

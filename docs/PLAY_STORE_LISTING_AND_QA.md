@@ -11,11 +11,12 @@
   - Optional Google Sign-In enables cloud sync and Gemini AI Ops tooling; Local Offline Mode works without sign-in.
 
 ## 2. Store Assets & Required URLs
-- [ ] **Privacy Policy URL** hosted over HTTPS describing: optional Google Sign-In, on-device Keystore encryption, user-configured Tailscale/MCP endpoints, and zero third-party ad SDKs.
-- [ ] **App Icon (512×512 PNG)** exported from the custom adaptive launcher icon.
-- [ ] **Feature Graphic (1024×500 PNG)** matching the `#05070B` dark console aesthetic.
+- [ ] **Privacy Policy URL** — Host `/public/privacy-policy.html` over HTTPS (source: `/docs/PRIVACY_POLICY.md`).
+- [x] **App Icon (512×512 PNG)** — Exported to `/docs/store-assets/play-store-icon-512.png` from the custom adaptive launcher icon.
+- [x] **Feature Graphic (1024×500 PNG)** — Generated to `/docs/store-assets/feature-graphic-1024x500.png` matching the `#05070B` dark console aesthetic.
 - [ ] **Phone & Tablet Screenshots (min 2 each):** Status Console, Interactive Knowledge Graph (full-screen), Server Settings + Connection Doctor TLS panel, and Evolution Ops (Fleet Doctor + Key Escrow).
-- [ ] **Data Safety Form:** Declare Account Info (optional Google Sign-In), App Activity (local-only audit/vector logs unless synced), and encrypted-in-transit / encrypted-at-rest flags.
+- [ ] **Data Safety Form:** Drafted & ready to copy from `/docs/DATA_SAFETY_FORM.md` (optional Google Sign-In, local-only encrypted logs/cache, encrypted-in-transit, reviewer offline instructions).
+- [x] **Automated Pre-Publish Audit:** Run `./scripts/verify_play_readiness.sh`.
 
 ## 3. Physical-Device QA Matrix (Pre-Production)
 Automated unit/Robolectric/Compose checks (**114/114 passed**) verify business logic and UI flows, **but cannot test real Tailscale VPN tunnels, NFC hardware, hardware biometrics, KeyChain `.p12` prompts, or Android 14+ swipe gestures**. Run the manual checks below on a real Android 12–16 device before promoting from Internal Testing:

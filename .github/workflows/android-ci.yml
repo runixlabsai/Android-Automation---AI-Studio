@@ -94,6 +94,20 @@ jobs:
             -Pandroid.injected.signing.key.password="$KEY_PASS" \
             --console=plain
 
+      - name: Verify AAB is signed with a release upload key (not Android Debug)
+        run: |
+          AAB_PATH=$(ls app/build/outputs/bundle/release/*.aab | head -n 1)
+          if [ -z "$AAB_PATH" ]; then
+            echo "Release AAB not found." >&2
+            exit 1
+          fi
+          CERT_INFO=$(keytool -printcert -jarfile "$AAB_PATH")
+          echo "$CERT_INFO" | grep -E "Owner:|Issuer:|SHA1:|SHA256:" || true
+          if echo "$CERT_INFO" | grep -qi "CN=Android Debug"; then
+            echo "ERROR: Release AAB is signed with Android Debug key. Refusing Play upload." >&2
+            exit 1
+          fi
+
       - name: Upload AAB to Google Play Internal Testing
         uses: r0adkll/upload-google-play@v1
         with:

@@ -11,3 +11,17 @@ state/
 workspace/*
 !workspace/.gitkeep
 *-debug.log
+
+# Android signing & build outputs (never commit production keys or secrets)
+*.jks
+*.keystore
+!debug.keystore
+keystore.properties
+play-service-account*.json
+local.properties
+.gradle/
+build/
+app/build/
+*.aab
+*.apk
+
